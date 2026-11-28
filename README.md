@@ -359,16 +359,18 @@ google-photos-web-cli people --name "John"
   A face already tagged as someone else is refused unless `--force` (or use `retag`).
 - **`person-create`** sends two requests, as the web app does: `k9FTge` puts the face in a
   new face group ("Create new person or pet"), then `fJT8fe` names it ("Edit name label").
-  The photo is read again to find the new group, and `people` to check the name. A name
+  The photo is read again to find the new group, and again to check the face shows the name. A name
   another person already has is refused (use `tag`; merging people is not supported). A
   tagged face is refused unless `--force`, which moves it to the new person. If naming
-  fails after the group was made, the error prints the group ID for `person-rename --person-id`.
+  fails after the group was made, the error prints the `person-rename --person-id … --photo …`
+  command that finishes the job.
 - **`retag`** is `tag --force` for a face that is already tagged: it prints old → new and
   re-reads the photo to check the new person is shown.
 - **`untag`** removes the person from one face (the red minus in Edit faces) and re-reads
   the photo. The person and their other photos are unchanged.
 - **`person-rename`** renames a person (face group); it is refused when another person has
-  the new name, and checked by reading `people` again.
+  the new name, and checked by reading `people` again. A brand-new group may be missing
+  from `people`; give `--person-id GROUP_ID --photo PHOTO_ID` and the name is checked on that photo.
 - **Adding a face Google did not detect is not supported.** The web app only offers faces
   Google detected ("Available to add"); a photo with none has no People section, and there
   is no way to draw a face box (manual face tagging is a mobile-app feature). Use the

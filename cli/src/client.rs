@@ -670,9 +670,33 @@ impl PhotosClient {
         )
     }
 
+    /// Every face group, following `yQelMe` page tokens (~500 groups per page).
     pub fn people(&mut self) -> Result<Vec<protocol::Person>> {
-        let data = self.rpc("yQelMe", json!([null, null, null, [[1, null, 1]]]))?;
-        protocol::people_index(&data)
+        self.people_paged(|client, payload| client.rpc("yQelMe", payload.clone()).map(Some))
+            .map(Option::unwrap_or_default)
+    }
+    fn people_paged(
+        &mut self,
+        mut fetch: impl FnMut(&mut Self, &Value) -> Result<Option<Value>>,
+    ) -> Result<Option<Vec<protocol::Person>>> {
+        let mut all: Vec<protocol::Person> = Vec::new();
+        let mut token: Option<String> = None;
+        for page_number in 0..100 {
+            let Some(data) = fetch(self, &protocol::people_payload(token.as_deref()))? else {
+                return Ok(None);
+            };
+            let (page, next) = protocol::people_page(&data, page_number == 0)?;
+            for person in page {
+                if !all.iter().any(|p| p.id == person.id) {
+                    all.push(person);
+                }
+            }
+            match next {
+                Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                _ => return Ok(Some(all)),
+            }
+        }
+        bail!("Google returned more than 100 pages of people; stopping")
     }
     pub fn inspect(&mut self, id: &str) -> Result<protocol::Inspection> {
         check_id(id)?;
@@ -698,8 +722,10 @@ impl PhotosClient {
         edit: protocol::FaceEdit,
     ) -> Result<()> {
         let payload = protocol::face_edit_payload(&photo.media_key, face_id, edit);
-        let data = self.rpc("k9FTge", payload)?;
-        protocol::confirm_face_edit_reply(&data, &photo.id)
+        // Replies differ by edit (a new-group reply did not start with the photo
+        // ID), so the caller confirms by re-reading the photo instead.
+        self.rpc("k9FTge", payload)?;
+        Ok(())
     }
     /// Set a face group's name (`fJT8fe`, person page "Edit name label" > Done).
     /// The caller confirms the result by re-reading `people`.
@@ -713,11 +739,11 @@ impl PhotosClient {
         if name.trim().is_empty() {
             bail!("The person name cannot be empty");
         }
-        self.rpc(
+        let data = self.rpc(
             "fJT8fe",
             protocol::rename_person_payload(group_id, name, photo_ids),
         )?;
-        Ok(())
+        protocol::confirm_person_rename_reply(&data, group_id)
     }
     /// Resolve exactly one existing face group for a write, by unique name or exact ID.
     pub fn resolve_person(
@@ -795,12 +821,12 @@ impl PhotosClient {
         let index = if names.is_empty() && ids.is_empty() {
             Vec::new()
         } else {
-            let payload = json!([null, null, null, [[1, null, 1]]]);
-            let data = retry_search(deadline, |remaining| {
-                self.rpc_with_timeout("yQelMe", &payload, remaining)
+            self.people_paged(|client, payload| {
+                retry_search(deadline, |remaining| {
+                    client.rpc_with_timeout("yQelMe", payload, remaining)
+                })
             })?
-            .context("Search time limit reached while resolving people. Retry with the same filters and page token, if supplied")?;
-            protocol::people_index(&data)?
+            .context("Search time limit reached while resolving people. Retry with the same filters and page token, if supplied")?
         };
         let people = resolve_people(&index, names, ids)?;
         self.search_filtered(query, people, options, token, deadline)
@@ -1196,7 +1222,7 @@ fn resolve_people(
     Ok(resolved)
 }
 
-fn resolve_tag_target(
+pub fn resolve_tag_target(
     index: &[protocol::Person],
     name: Option<&str>,
     id: Option<&str>,

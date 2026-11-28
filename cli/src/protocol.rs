@@ -519,6 +519,22 @@ pub fn parse_people(rows: &Value) -> Result<Vec<Person>> {
     }
     Ok(people)
 }
+/// `yQelMe` request for one page of face groups. The first page has a null token;
+/// each reply carries the next page's token at `[0]` (a page holds ~500 groups).
+pub fn people_payload(token: Option<&str>) -> Value {
+    json!([token, null, null, [[1, null, 1]]])
+}
+/// One page of face groups plus the next page token (None on the last page).
+/// The first page must contain the face-group section; a later page without it
+/// (seen live: the page after the last one) is empty.
+pub fn people_page(data: &Value, first: bool) -> Result<(Vec<Person>, Option<String>)> {
+    let people = match people_index(data) {
+        Ok(people) => people,
+        Err(_) if !first => return Ok((Vec::new(), None)),
+        Err(err) => return Err(err),
+    };
+    Ok((people, string(field(data, 0)).filter(|t| !t.is_empty())))
+}
 pub fn people_index(data: &Value) -> Result<Vec<Person>> {
     let sections = field(data, 1)
         .as_array()
@@ -921,13 +937,18 @@ pub fn face_edit_payload(media_key: &str, face_id: &str, edit: FaceEdit) -> Valu
 pub fn tag_face_payload(media_key: &str, face_id: &str, person_id: &str) -> Value {
     face_edit_payload(media_key, face_id, FaceEdit::Assign(person_id))
 }
-/// Checks that a `k9FTge` reply describes this photo (`[0][0][0]`). The change
-/// itself is confirmed by re-reading the photo.
-pub fn confirm_face_edit_reply(data: &Value, photo_id: &str) -> Result<()> {
-    if field(field(field(data, 0), 0), 0).as_str() != Some(photo_id) {
-        bail!(
-            "Google's face-edit response did not describe this photo; check with 'google-photos-web-cli inspect'"
-        );
+/// Checks an `fJT8fe` reply. Recorded live (Nov 2026):
+/// `[[photo_id],[group_id,[owner,n]],[group_id,[owner,n]]]`, where the first
+/// entry is one of the person's photos (not necessarily one that was sent).
+/// The group must be echoed; the name itself is confirmed by reading back.
+pub fn confirm_person_rename_reply(data: &Value, group_id: &str) -> Result<()> {
+    let echoed = data.as_array().is_some_and(|rows| {
+        rows.iter()
+            .skip(1)
+            .any(|row| field(row, 0).as_str() == Some(group_id))
+    });
+    if !echoed {
+        bail!("Google's rename response did not mention face group {group_id}; check with 'google-photos-web-cli people'");
     }
     Ok(())
 }
@@ -1342,12 +1363,46 @@ mod face_tests {
     }
 
     #[test]
-    fn face_edit_reply_must_describe_the_photo() {
-        let body = include_str!("../tests/fixtures/k9ftge_response.txt");
-        let data = rpc_data(body, "k9FTge").unwrap();
-        confirm_face_edit_reply(&data, PHOTO).unwrap();
-        assert!(confirm_face_edit_reply(&data, "AF1QipOtherPhoto").is_err());
-        assert!(confirm_face_edit_reply(&json!([]), PHOTO).is_err());
+    fn rename_reply_must_echo_the_group() {
+        // Recorded fJT8fe reply with IDs replaced by synthetic values.
+        let data = fixture(include_str!("../tests/fixtures/fjt8fe_response.json"));
+        confirm_person_rename_reply(&data, PERSON).unwrap();
+        assert!(confirm_person_rename_reply(&data, "AF1QipOtherGroup").is_err());
+        // The photo in [0] is not a group echo.
+        assert!(
+            confirm_person_rename_reply(&data, "AF1QipSynthetic021xxxxxxxxxxxxxxxxxxxxxxx")
+                .is_err()
+        );
+        assert!(confirm_person_rename_reply(&json!([]), PERSON).is_err());
+        assert!(confirm_person_rename_reply(&json!(null), PERSON).is_err());
+    }
+
+    #[test]
+    fn people_list_pages_until_google_stops_returning_a_token() {
+        assert_eq!(
+            people_payload(None),
+            json!([null, null, null, [[1, null, 1]]])
+        );
+        assert_eq!(people_payload(Some("next"))[0], "next");
+        let page = |token: Value, id: &str| {
+            json!([
+                token,
+                [[1, [[[id], ["thumb", null, null, null, null, "Jane Doe"]]]]]
+            ])
+        };
+        let (people, next) = people_page(&page(json!("token-2"), "AF1QipGroupA"), true).unwrap();
+        assert_eq!(
+            (people[0].id.as_str(), next.as_deref()),
+            ("AF1QipGroupA", Some("token-2"))
+        );
+        let last = |token: Value| people_page(&page(token, "AF1QipGroupB"), false).unwrap();
+        assert_eq!(last(json!(null)).1, None);
+        assert_eq!(last(json!("")).1, None);
+        // A trailing page without the face-group section ends the list...
+        assert!(people_page(&json!([]), false).unwrap().0.is_empty());
+        assert!(people_page(&json!([null, []]), false).unwrap().1.is_none());
+        // ...but a first page without it is an error.
+        assert!(people_page(&json!([]), true).is_err());
     }
 
     #[test]

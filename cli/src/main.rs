@@ -301,14 +301,14 @@ JSON reports status (retagged, unchanged, dry_run), face, person, previous_perso
 Like Info > People > Edit faces > Add > "Create new person or pet" > Create >
 Done on photos.google.com, then "Edit name label" on the new person's page.
 Two requests: k9FTge puts the face in a new face group, then fJT8fe names it.
-The photo is read again to find the new group ID, and 'people' is read again
-to check the name; exit 1 if either is not confirmed.
+The photo is read again to find the new group ID, and again after naming to
+check the face shows the name; exit 1 if either is not confirmed.
 
 --face is the index from 'google-photos-web-cli inspect'; --face-id is its face_id.
 Refused if another person already has that name (use 'tag' instead; merging
 is not supported) or if the face is already tagged (unless --force, which
 moves the face to the new person). If naming fails after the group was
-created, the error prints the group ID: name it with 'person-rename --person-id'.
+created, the error prints the 'person-rename --person-id ... --photo ...' to finish.
 Faces Google did not detect cannot be added: the web app has no way to draw a face.
 JSON reports status (created, dry_run), the face, and person {id, name}."#
     )]
@@ -323,7 +323,10 @@ Sends fJT8fe, the request photos.google.com sends from a person's page (More
 options > Edit name label > Done), with up to 12 of the person's photos as the
 web app does. Then reads 'people' again and exits 1 unless the name changed.
 --person must match exactly one named person; --person-id is an ID from
-'google-photos-web-cli people'. Refused if another person already has NEW_NAME
+'google-photos-web-cli people' or 'inspect'. A brand-new or unnamed group may be
+missing from 'people': then add --photo PHOTO_ID (a photo that shows it), and
+the name is checked on that photo:
+  google-photos-web-cli person-rename --person-id GROUP_ID --photo PHOTO_ID "Jane Doe" Refused if another person already has NEW_NAME
 (merging is not supported). A person who already has NEW_NAME is left unchanged.
 JSON reports status (renamed, unchanged, dry_run), person_id, old_name, name."#
     )]
@@ -1393,6 +1396,10 @@ struct PersonRenameArgs {
     person_id: Option<String>,
     /// The new name
     new_name: String,
+    /// A photo showing this person (repeatable). Needed for a new or unnamed group
+    /// that 'people' does not list; the name is then checked on this photo
+    #[arg(long = "photo", value_name = "PHOTO_ID")]
+    photos: Vec<String>,
     /// Print the request that would be sent; change nothing
     #[arg(long)]
     dry_run: bool,
@@ -1526,10 +1533,11 @@ fn run_person_create(client: &mut PhotosClient, args: &PersonCreateArgs) -> Resu
     eprintln!("New face group {group_id}; naming it…");
     let named = client
         .rename_person(&group_id, name, &photo_ids)
-        .and_then(|()| confirm_person_name(client, &group_id, name));
+        .and_then(|()| confirm_name_on_photo(client, &photo.id, &group_id, name));
     if let Err(err) = named {
         bail!(
-            "{err:#}\nThe face is now in a new, unnamed face group {group_id}. Name it with: google-photos-web-cli person-rename --person-id {group_id} {name:?}"
+            "{err:#}\nThe face is now in a new face group {group_id}. Name it with: google-photos-web-cli person-rename --person-id {group_id} --photo {} {name:?}",
+            photo.id
         );
     }
     let person = protocol::Person {
@@ -1554,6 +1562,48 @@ fn run_person_create(client: &mut PhotosClient, args: &PersonCreateArgs) -> Resu
     );
     Ok(())
 }
+/// Re-read a photo and require one of its faces to show `group_id` named `name`.
+/// This works for a brand-new group, which 'people' may not list yet.
+fn confirm_name_on_photo(
+    client: &mut PhotosClient,
+    photo_id: &str,
+    group_id: &str,
+    name: &str,
+) -> Result<()> {
+    let now = client.photo_faces(photo_id)?;
+    let shown = now
+        .faces
+        .iter()
+        .filter_map(|f| f.person.as_ref())
+        .find(|p| p.id == group_id);
+    match shown {
+        Some(p) if p.name.as_deref().map(str::trim) == Some(name) => Ok(()),
+        Some(p) => bail!(
+            "Google Photos accepted the request, but face group {group_id} shows as {:?} on photo {photo_id}, not {name:?}",
+            p.name.as_deref().unwrap_or("(unnamed)")
+        ),
+        None => bail!("Photo {photo_id} no longer shows face group {group_id}; check with 'google-photos-web-cli inspect {photo_id}'"),
+    }
+}
+/// Find a face group by ID on the given photos (for groups 'people' does not list).
+fn person_on_photos(
+    client: &mut PhotosClient,
+    photos: &[String],
+    group_id: &str,
+) -> Result<google_photos_web_cli::protocol::Person> {
+    for photo in photos {
+        let faces = client.photo_faces(photo)?;
+        if let Some(p) = faces
+            .faces
+            .iter()
+            .filter_map(|f| f.person.as_ref())
+            .find(|p| p.id == group_id)
+        {
+            return Ok(p.clone());
+        }
+    }
+    bail!("Face group {group_id} is not in 'people' and none of the --photo photos shows it; check 'google-photos-web-cli inspect PHOTO_ID --json'")
+}
 /// Re-read the people list and require `group_id` to carry exactly `name`.
 fn confirm_person_name(client: &mut PhotosClient, group_id: &str, name: &str) -> Result<()> {
     let now = client.people()?;
@@ -1571,8 +1621,17 @@ fn confirm_person_name(client: &mut PhotosClient, group_id: &str, name: &str) ->
 fn run_person_rename(client: &mut PhotosClient, args: &PersonRenameArgs) -> Result<()> {
     use google_photos_web_cli::protocol;
     let name = args.new_name.trim();
-    let person = client.resolve_person(args.person.as_deref(), args.person_id.as_deref())?;
     let index = client.people()?;
+    let person = match (&args.person_id, args.person.as_deref()) {
+        // A brand-new or unnamed group may be missing from 'people': find it on --photo.
+        (Some(id), _) if !index.iter().any(|p| &p.id == id) => {
+            if args.photos.is_empty() {
+                bail!("Face group {id} is not in 'people' (new or unnamed groups may be missing). Add --photo PHOTO_ID with a photo that shows it");
+            }
+            person_on_photos(client, &args.photos, id)?
+        }
+        (id, name) => client::resolve_tag_target(&index, name, id.as_deref())?,
+    };
     protocol::check_new_person_name(&index, name, Some(&person.id))?;
     let old = person.name.clone();
     let status = if old.as_deref() == Some(name) {
@@ -1585,15 +1644,22 @@ fn run_person_rename(client: &mut PhotosClient, args: &PersonRenameArgs) -> Resu
     let mut payload = None;
     if status != "unchanged" {
         // The web app sends the person's photos it is showing; send up to 12 too.
-        let photos = client.search_person("", None, Some(&person.id), 12, None)?;
-        let photo_ids: Vec<String> = photos.items.into_iter().map(|p| p.id).collect();
+        let photo_ids: Vec<String> = if args.photos.is_empty() {
+            let photos = client.search_person("", None, Some(&person.id), 12, None)?;
+            photos.items.into_iter().map(|p| p.id).collect()
+        } else {
+            args.photos.iter().take(12).cloned().collect()
+        };
         payload = Some(protocol::rename_person_payload(
             &person.id, name, &photo_ids,
         ));
         if status == "renamed" {
             eprintln!("Renaming {} to {name:?}…", person_label(&person));
             client.rename_person(&person.id, name, &photo_ids)?;
-            confirm_person_name(client, &person.id, name)?;
+            match args.photos.first() {
+                Some(photo) => confirm_name_on_photo(client, photo, &person.id, name)?,
+                None => confirm_person_name(client, &person.id, name)?,
+            }
         }
     }
     if args.json {
@@ -1625,7 +1691,7 @@ fn run_person_rename(client: &mut PhotosClient, args: &PersonRenameArgs) -> Resu
             }
         }
         _ => println!(
-            "Renamed person {} from {old} to {name:?} (checked in the people list).",
+            "Renamed person {} from {old} to {name:?} (checked by reading it back).",
             person.id
         ),
     }
@@ -2078,6 +2144,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if args.new_name.trim().is_empty() {
                 bail!("The person name cannot be empty");
+            }
+            for photo in &args.photos {
+                client::check_id(photo)?;
             }
             with_saved(|client| run_person_rename(client, &args))?;
         }
