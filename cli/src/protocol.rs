@@ -967,6 +967,40 @@ pub fn face_clusters(ext: &Value, face_id: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+/// Decides whether a face edit worked from a fresh read of the photo (`fDcn4b`),
+/// never from the `k9FTge` reply, whose shape varies (seen live Nov 2026: replies
+/// that did not describe the photo for tags that were applied).
+/// `expected` is the group the face must show, or None for "no longer `removed`".
+pub fn face_edit_outcome(
+    reread: &PhotoFaces,
+    face_id: &str,
+    expected: Option<&str>,
+    removed: Option<&str>,
+) -> Result<()> {
+    let shown = reread
+        .faces
+        .iter()
+        .find(|f| f.face_id == face_id)
+        .and_then(|f| f.person.as_ref());
+    let label = |p: Option<&Person>| {
+        p.map_or("no person".to_owned(), |p| {
+            p.name
+                .clone()
+                .unwrap_or_else(|| format!("unnamed face group {}", p.id))
+        })
+    };
+    match (expected, removed) {
+        (Some(want), _) if shown.map(|p| p.id.as_str()) != Some(want) => bail!(
+            "Google Photos accepted the request, but the face now shows {} instead of face group {want}",
+            label(shown)
+        ),
+        (None, Some(old)) if shown.is_some_and(|p| p.id == old) => bail!(
+            "Google Photos accepted the request, but the face is still tagged as {}",
+            label(shown)
+        ),
+        _ => Ok(()),
+    }
+}
 /// Picks the face group Google created for a face: a cluster linked after the
 /// write but not before. When several appeared, the one listed as a face group
 /// (field 18) wins; anything still ambiguous is an error, never a guess.
@@ -1375,6 +1409,22 @@ mod face_tests {
         );
         assert!(confirm_person_rename_reply(&json!([]), PERSON).is_err());
         assert!(confirm_person_rename_reply(&json!(null), PERSON).is_err());
+    }
+
+    #[test]
+    fn face_edits_are_judged_by_rereading_not_by_the_reply() {
+        // A reply that does not describe the photo (seen live for tags that were
+        // applied) fails the advisory check...
+        let unrelated = json!([[["AF1QipSomeOtherRecord", [null]]]]);
+        assert!(confirm_face_tag(&unrelated, PHOTO, UNTAGGED_FACE, PERSON).is_err());
+        // ...but the outcome comes from the re-read photo.
+        let photo = parse_photo_faces(&ext(), PHOTO).unwrap();
+        face_edit_outcome(&photo, TAGGED_FACE, Some(PERSON), None).unwrap();
+        assert!(face_edit_outcome(&photo, UNTAGGED_FACE, Some(PERSON), None).is_err());
+        assert!(face_edit_outcome(&photo, TAGGED_FACE, Some("AF1QipOther"), None).is_err());
+        // Untag: done once the face no longer shows the removed person.
+        face_edit_outcome(&photo, UNTAGGED_FACE, None, Some(PERSON)).unwrap();
+        assert!(face_edit_outcome(&photo, TAGGED_FACE, None, Some(PERSON)).is_err());
     }
 
     #[test]

@@ -375,7 +375,8 @@ google-photos-web-cli people --name "John"
   Google detected ("Available to add"); a photo with none has no People section, and there
   is no way to draw a face box (manual face tagging is a mobile-app feature). Use the
   Google Photos app for those, then `tag` works on the new face if it shows up in `inspect`.
-- Writes are sent once (never retried).
+- Writes are sent once (never retried). Success is decided by reading the photo again, not
+  from Google's reply, whose shape varies.
 
 ### Pagination and long result lists
 

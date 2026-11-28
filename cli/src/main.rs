@@ -265,8 +265,8 @@ A face that is already tagged is refused unless --force (or use 'retag', which
 shows the old -> new person); a face already tagged with the same person is
 left unchanged.
 --dry-run prints the exact request without sending it. Nothing is retried
-automatically; the change is confirmed from Google's response and by reading
-the photo again.
+automatically; success is decided by reading the photo again (Google's reply
+is only advisory: its shape varies).
 
 Related: new person -> 'person-create'; wrong person -> 'retag';
 remove a tag -> 'untag'; rename a person -> 'person-rename'."#
@@ -1291,21 +1291,16 @@ fn run_tag(client: &mut PhotosClient, args: &TagArgs, retag: bool) -> Result<()>
             photo.filename.as_deref().unwrap_or(&photo.id),
             label(&person)
         );
+        // The reply is advisory; success is decided by reading the photo again.
         client.tag_face(&photo, &face.face_id, &person.id)?;
         let now = client.photo_faces(&photo.id)?;
-        let shown = now
-            .faces
-            .iter()
-            .find(|f| f.face_id == face.face_id)
-            .and_then(|f| f.person.as_ref());
-        if shown.map(|p| p.id.as_str()) != Some(person.id.as_str()) {
-            bail!(
-                "Google Photos accepted the request, but face {} now shows {} instead of {}",
-                face.index,
-                shown.map_or("no person".to_owned(), label),
-                label(&person)
-            );
-        }
+        google_photos_web_cli::protocol::face_edit_outcome(
+            &now,
+            &face.face_id,
+            Some(&person.id),
+            None,
+        )
+        .with_context(|| format!("Face {} was not tagged as {}", face.index, label(&person)))?;
     }
     if args.json {
         let mut value = serde_json::json!({
@@ -1714,19 +1709,8 @@ fn run_untag(client: &mut PhotosClient, args: &UntagArgs) -> Result<()> {
             );
             client.edit_face(&photo, &face.face_id, FaceEdit::Remove)?;
             let now = client.photo_faces(&photo.id)?;
-            let still = now
-                .faces
-                .iter()
-                .find(|f| f.face_id == face.face_id)
-                .and_then(|f| f.person.as_ref())
-                .is_some_and(|p| p.id == previous.id);
-            if still {
-                bail!(
-                    "Google Photos accepted the request, but face {} is still tagged as {}",
-                    face.index,
-                    person_label(previous)
-                );
-            }
+            protocol::face_edit_outcome(&now, &face.face_id, None, Some(&previous.id))
+                .with_context(|| format!("Face {} was not untagged", face.index))?;
             "untagged"
         }
     };

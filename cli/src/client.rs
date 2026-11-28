@@ -761,10 +761,12 @@ impl PhotosClient {
         photo: &protocol::PhotoFaces,
         face_id: &str,
         person_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let payload = protocol::tag_face_payload(&photo.media_key, face_id, person_id);
         let data = self.rpc("k9FTge", payload)?;
-        protocol::confirm_face_tag(&data, &photo.id, face_id, person_id)
+        // Advisory only: live replies sometimes describe the photo and sometimes
+        // do not, even when the tag was applied. The caller re-reads the photo.
+        Ok(protocol::confirm_face_tag(&data, &photo.id, face_id, person_id).is_ok())
     }
     pub fn search(
         &mut self,
