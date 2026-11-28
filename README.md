@@ -317,25 +317,63 @@ back and compared with the requested time and offset; any mismatch is `failed` a
 exit code is 1. Photos already at the new time are not written. Google stores whole
 seconds. There is no undo command: set the `old_taken_at` value printed for each photo.
 
-### Tag a face with an existing person
+### Tagging people
 
-`google-photos-web-cli tag` assigns one
-detected face to an existing face group, the same edit as Info → People → Edit
-faces → Add → person → Done on photos.google.com.
+The same edits as Info → People → Edit faces on photos.google.com. Every command
+here writes to your library and has no undo, so run it with `--dry-run` first
+(prints the exact request, sends nothing); `--json` gives machine-readable output.
+Faces are numbered left to right by `inspect`; `--face-id` (from `inspect --json`)
+is the stable alternative to `--face N`.
 
 ```bash
-google-photos-web-cli inspect PHOTO_ID                                   # faces: [index] box  person|untagged
-google-photos-web-cli tag PHOTO_ID --face 0 --person "Emma Example" --dry-run
-google-photos-web-cli tag PHOTO_ID --face 0 --person "Emma Example"
-google-photos-web-cli tag PHOTO_ID --face-id FACE_ID --person-id GROUP_ID --json
+# 1. See the detected faces and who they are tagged as
+google-photos-web-cli inspect PHOTO_ID                       # Faces: [index] box  person|untagged
+
+# 2a. Face of someone who already exists in People
+google-photos-web-cli tag PHOTO_ID --face 0 --person "Jane Doe" --dry-run
+google-photos-web-cli tag PHOTO_ID --face 0 --person "Jane Doe"
+
+# 2b. Face of someone new: create the named person from this face
+google-photos-web-cli person-create PHOTO_ID --face 1 --name "John Doe" --dry-run
+google-photos-web-cli person-create PHOTO_ID --face 1 --name "John Doe"
+google-photos-web-cli tag OTHER_PHOTO_ID --face 0 --person "John Doe"   # then tag the rest
+
+# 2c. Face tagged as the wrong person
+google-photos-web-cli retag PHOTO_ID --face 0 --person "Jane Doe" --dry-run   # shows old -> new
+google-photos-web-cli retag PHOTO_ID --face 0 --person "Jane Doe"
+
+# 2d. Remove a tag (the face stays detected, "available to add")
+google-photos-web-cli untag PHOTO_ID --face 0 --dry-run
+google-photos-web-cli untag PHOTO_ID --face 0
+
+# Rename a person everywhere
+google-photos-web-cli person-rename --person "John Doe" "John Q. Doe" --dry-run
+
+# 3. Check
+google-photos-web-cli inspect PHOTO_ID
+google-photos-web-cli people --name "John"
 ```
 
-- `--person` must match exactly one named face group (same rules as `search --person`);
-  ambiguous or unknown names fail. `--person-id` must be a group ID from `google-photos-web-cli people`.
-- A face that is already tagged is refused unless `--force`; one already tagged with
-  the same person is left alone. New people cannot be created or named here.
-- `--dry-run` prints the exact request (`k9FTge` payload) and sends nothing.
-- The write is sent once (never retried) and confirmed from Google's response.
+- **`tag`** assigns a face to an existing person. `--person` must match exactly one named
+  face group (same rules as `search --person`); `--person-id` is an ID from `people`.
+  A face already tagged as someone else is refused unless `--force` (or use `retag`).
+- **`person-create`** sends two requests, as the web app does: `k9FTge` puts the face in a
+  new face group ("Create new person or pet"), then `fJT8fe` names it ("Edit name label").
+  The photo is read again to find the new group, and `people` to check the name. A name
+  another person already has is refused (use `tag`; merging people is not supported). A
+  tagged face is refused unless `--force`, which moves it to the new person. If naming
+  fails after the group was made, the error prints the group ID for `person-rename --person-id`.
+- **`retag`** is `tag --force` for a face that is already tagged: it prints old → new and
+  re-reads the photo to check the new person is shown.
+- **`untag`** removes the person from one face (the red minus in Edit faces) and re-reads
+  the photo. The person and their other photos are unchanged.
+- **`person-rename`** renames a person (face group); it is refused when another person has
+  the new name, and checked by reading `people` again.
+- **Adding a face Google did not detect is not supported.** The web app only offers faces
+  Google detected ("Available to add"); a photo with none has no People section, and there
+  is no way to draw a face box (manual face tagging is a mobile-app feature). Use the
+  Google Photos app for those, then `tag` works on the new face if it shows up in `inspect`.
+- Writes are sent once (never retried).
 
 ### Pagination and long result lists
 
@@ -505,13 +543,14 @@ google-photos-web-cli search beach --all --json > results.json
 google-photos-web-cli inspect AF1QipExamplePhotoId --json
 google-photos-web-cli download AF1QipExamplePhotoId --dir ./photos
 google-photos-web-cli tag AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+google-photos-web-cli person-create AF1QipExamplePhotoId --face 1 --name "John Doe" --dry-run
 google-photos-web-cli upload IMG_0001.jpg --album "Trip 2026" --create-album --dry-run
 google-photos-web-cli set-date --album "Trip 2026" --date 2026-11-22T10:00 --keep-spacing --dry-run
 ```
 
 Exit codes: 0 success, 1 runtime error, 2 bad command line (the error ends with
 a pointer to the relevant `--help`). Only `upload`, `album-create`, `album-add`,
-`album-rename`, `tag` and `set-date` change your library; preview them with `--dry-run`.
+`album-rename`, `tag`, `retag`, `untag`, `person-create`, `person-rename` and `set-date` change your library; preview them with `--dry-run`.
 
 | Command | Purpose |
 | --- | --- |
@@ -528,6 +567,10 @@ a pointer to the relevant `--help`). Only `upload`, `album-create`, `album-add`,
 | `search [QUERY]` | One search interface for text, repeated people, locations, content phrases, dates, and pagination |
 | `inspect PHOTO_ID` | Read photo metadata, people tags, and every detected face |
 | `tag PHOTO_ID --face N --person NAME` | Tag one detected face with an existing person (writes; `--dry-run` available) |
+| `person-create PHOTO_ID --face N --name NAME` | Create a new named person from one detected face; verified by reading back (writes; `--dry-run` available) |
+| `retag PHOTO_ID --face N --person NAME` | Change a face tagged as the wrong person; prints old → new, verified (writes; `--dry-run` available) |
+| `untag PHOTO_ID --face N` | Remove the person from one detected face; verified (writes; `--dry-run` available) |
+| `person-rename (--person NAME \| --person-id ID) NEW_NAME` | Rename a person; refuses duplicate names, verified (writes; `--dry-run` available) |
 | `download PHOTO_ID` | Save full-size media |
 | `albums [--json]` | List albums offered by the Add to album picker |
 | `album-add PHOTO_ID... --album TITLE --yes` | Add photos to an existing album (writes; `--dry-run` available) |

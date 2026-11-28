@@ -888,17 +888,120 @@ pub fn parse_photo_faces(ext: &Value, id: &str) -> Result<PhotoFaces> {
         faces,
     })
 }
-/// `k9FTge` payload sent by photos.google.com when "Edit faces" assigns a detected
-/// face to an existing face group and the user presses Done.
-pub fn tag_face_payload(media_key: &str, face_id: &str, person_id: &str) -> Value {
+/// One face change inside a `k9FTge` request. photos.google.com sends the same
+/// request for all three when "Edit faces" is confirmed with Done; only the entry
+/// for the face differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceEdit<'a> {
+    /// Add > (existing person): `[[face_id],[group_id]]`.
+    Assign(&'a str),
+    /// Add > "Create new person or pet" > Create: `[[face_id],null,[[0]]]`. Google
+    /// makes a new, unnamed face group holding this face.
+    NewGroup,
+    /// The red minus on a tagged face: `[[face_id],null,null,[]]`.
+    Remove,
+}
+pub fn face_edit_payload(media_key: &str, face_id: &str, edit: FaceEdit) -> Value {
+    let entry = match edit {
+        FaceEdit::Assign(group_id) => json!([[face_id], [group_id]]),
+        FaceEdit::NewGroup => json!([[face_id], null, [[0]]]),
+        FaceEdit::Remove => json!([[face_id], null, null, []]),
+    };
     let mut options = vec![Value::Null; 20];
     options.push(json!([]));
     json!([
         [null, media_key],
-        [[[face_id], [person_id]]],
+        [entry],
         [options],
         [[], [null, null, [null, 1]]]
     ])
+}
+/// `k9FTge` payload sent by photos.google.com when "Edit faces" assigns a detected
+/// face to an existing face group and the user presses Done.
+pub fn tag_face_payload(media_key: &str, face_id: &str, person_id: &str) -> Value {
+    face_edit_payload(media_key, face_id, FaceEdit::Assign(person_id))
+}
+/// Checks that a `k9FTge` reply describes this photo (`[0][0][0]`). The change
+/// itself is confirmed by re-reading the photo.
+pub fn confirm_face_edit_reply(data: &Value, photo_id: &str) -> Result<()> {
+    if field(field(field(data, 0), 0), 0).as_str() != Some(photo_id) {
+        bail!(
+            "Google's face-edit response did not describe this photo; check with 'google-photos-web-cli inspect'"
+        );
+    }
+    Ok(())
+}
+/// Every cluster ID linked to `face_id` in field 20 of an extended-photo record
+/// (`fDcn4b` response). Comparing this before and after "create new person" finds
+/// the new face group even while it is still unnamed.
+pub fn face_clusters(ext: &Value, face_id: &str) -> Vec<String> {
+    field(field(ext, 0), 20)
+        .as_array()
+        .map(|links| {
+            links
+                .iter()
+                .filter(|link| field(field(link, 1), 0).as_str() == Some(face_id))
+                .filter_map(|link| string(field(field(link, 0), 0)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// Picks the face group Google created for a face: a cluster linked after the
+/// write but not before. When several appeared, the one listed as a face group
+/// (field 18) wins; anything still ambiguous is an error, never a guess.
+pub fn new_face_group(
+    before: &[String],
+    after: &[String],
+    groups_after: &[Person],
+) -> Result<String> {
+    let fresh: Vec<&String> = after.iter().filter(|c| !before.contains(c)).collect();
+    let grouped: Vec<&String> = fresh
+        .iter()
+        .copied()
+        .filter(|c| groups_after.iter().any(|p| &p.id == *c))
+        .collect();
+    match (grouped.as_slice(), fresh.as_slice()) {
+        ([one], _) | ([], [one]) => Ok((*one).clone()),
+        ([], []) => bail!(
+            "Google accepted the request, but the face is not linked to a new face group; check with 'google-photos-web-cli inspect'"
+        ),
+        _ => bail!(
+            "Google linked the face to several new clusters; check with 'google-photos-web-cli inspect --json' and name the right one with 'person-rename --person-id'"
+        ),
+    }
+}
+/// `fJT8fe` payload sent by photos.google.com when a person page's "Edit name
+/// label" is confirmed with Done: `[[group_id],name,null,null,null,[[photo_id],…]]`.
+/// The web client lists the person's photos it is showing (12 when captured); the
+/// CLI sends photos it knows are in the group.
+pub fn rename_person_payload(group_id: &str, name: &str, photo_ids: &[String]) -> Value {
+    let photos: Vec<Value> = photo_ids.iter().map(|id| json!([id])).collect();
+    json!([[group_id], name, null, null, null, photos])
+}
+/// Validates a new person name and refuses one another face group already has
+/// (the web app would offer to merge the two people instead).
+pub fn check_new_person_name(index: &[Person], name: &str, except_id: Option<&str>) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("The person name cannot be empty");
+    }
+    if name.chars().count() > 100 || name.chars().any(char::is_control) {
+        bail!("The person name must be at most 100 characters, without control characters");
+    }
+    if let Some(other) = index.iter().find(|p| {
+        Some(p.id.as_str()) != except_id
+            && p.name
+                .as_deref()
+                .is_some_and(|n| n.trim().to_lowercase() == name.to_lowercase())
+    }) {
+        bail!(
+            "Another person is already named {:?} (face group {}). Use 'google-photos-web-cli tag --person-id {}' to add this face to them; merging people is not supported",
+            other.name.as_deref().unwrap_or_default(),
+            other.id,
+            other.id
+        );
+    }
+    Ok(())
 }
 /// Confirms that Google's updated record (`k9FTge` response `[0][0]`) links the
 /// face to the person. Anything else is an error, so a write is never assumed.
@@ -1198,6 +1301,112 @@ mod face_tests {
         assert!(confirm_face_tag(&data, PHOTO, TAGGED_FACE, "AF1QipOther").is_err());
         assert!(confirm_face_tag(&data, "AF1QipOtherPhoto", TAGGED_FACE, PERSON).is_err());
         assert!(confirm_face_tag(&json!([]), PHOTO, TAGGED_FACE, PERSON).is_err());
+    }
+
+    fn fixture(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn new_person_and_untag_payloads_match_the_recorded_web_requests() {
+        assert_eq!(
+            face_edit_payload("synthetic-media-key", UNTAGGED_FACE, FaceEdit::NewGroup),
+            fixture(include_str!(
+                "../tests/fixtures/k9ftge_new_person_request.json"
+            ))
+        );
+        assert_eq!(
+            face_edit_payload("synthetic-media-key", TAGGED_FACE, FaceEdit::Remove),
+            fixture(include_str!("../tests/fixtures/k9ftge_untag_request.json"))
+        );
+        assert_eq!(
+            face_edit_payload("synthetic-media-key", TAGGED_FACE, FaceEdit::Assign(PERSON)),
+            tag_face_payload("synthetic-media-key", TAGGED_FACE, PERSON)
+        );
+    }
+
+    #[test]
+    fn rename_payload_matches_the_recorded_web_request() {
+        let photos = [
+            PHOTO.to_owned(),
+            "AF1QipSynthetic021xxxxxxxxxxxxxxxxxxxxxxx".to_owned(),
+        ];
+        assert_eq!(
+            rename_person_payload(PERSON, "Jane Doe", &photos),
+            fixture(include_str!("../tests/fixtures/fjt8fe_request.json"))
+        );
+        assert_eq!(
+            rename_person_payload(PERSON, "Jane Doe", &[]),
+            json!([[PERSON], "Jane Doe", null, null, null, []])
+        );
+    }
+
+    #[test]
+    fn face_edit_reply_must_describe_the_photo() {
+        let body = include_str!("../tests/fixtures/k9ftge_response.txt");
+        let data = rpc_data(body, "k9FTge").unwrap();
+        confirm_face_edit_reply(&data, PHOTO).unwrap();
+        assert!(confirm_face_edit_reply(&data, "AF1QipOtherPhoto").is_err());
+        assert!(confirm_face_edit_reply(&json!([]), PHOTO).is_err());
+    }
+
+    #[test]
+    fn face_clusters_lists_only_links_for_that_face() {
+        let tagged = face_clusters(&ext(), TAGGED_FACE);
+        assert!(tagged.contains(&PERSON.to_owned()));
+        assert!(!face_clusters(&ext(), UNTAGGED_FACE).contains(&PERSON.to_owned()));
+        assert!(face_clusters(&ext(), "AF1QipNoSuchFace").is_empty());
+        assert!(face_clusters(&json!([]), TAGGED_FACE).is_empty());
+    }
+
+    #[test]
+    fn new_face_group_is_the_one_new_cluster_and_never_a_guess() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let group = |id: &str| Person {
+            id: id.into(),
+            name: None,
+        };
+        let before = s(&["internal-1"]);
+        // One new cluster, not yet listed as a face group (unnamed).
+        assert_eq!(
+            new_face_group(&before, &s(&["internal-1", "new-group"]), &[]).unwrap(),
+            "new-group"
+        );
+        // Several new clusters: the one listed as a face group wins.
+        assert_eq!(
+            new_face_group(
+                &before,
+                &s(&["internal-1", "internal-2", "new-group"]),
+                &[group("new-group")]
+            )
+            .unwrap(),
+            "new-group"
+        );
+        assert!(new_face_group(&before, &before, &[]).is_err());
+        assert!(new_face_group(&before, &s(&["a", "b"]), &[]).is_err());
+        assert!(new_face_group(&[], &s(&["a", "b"]), &[group("a"), group("b")]).is_err());
+    }
+
+    #[test]
+    fn new_person_names_must_be_unique_and_sane() {
+        let index = vec![
+            Person {
+                id: PERSON.into(),
+                name: Some("Jane Doe".into()),
+            },
+            Person {
+                id: "AF1QipUnnamed".into(),
+                name: None,
+            },
+        ];
+        check_new_person_name(&index, "John Doe", None).unwrap();
+        let err = check_new_person_name(&index, " jane doe ", None).unwrap_err();
+        assert!(err.to_string().contains(PERSON));
+        // Renaming Jane to a different spelling of her own name is allowed.
+        check_new_person_name(&index, "JANE DOE", Some(PERSON)).unwrap();
+        assert!(check_new_person_name(&index, "  ", None).is_err());
+        assert!(check_new_person_name(&index, "Jane\nDoe", None).is_err());
+        assert!(check_new_person_name(&index, &"x".repeat(101), None).is_err());
     }
 }
 

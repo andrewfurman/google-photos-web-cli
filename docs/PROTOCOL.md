@@ -27,6 +27,10 @@ The baseline framing and metadata positions are credited in the third-party noti
 | Album contents | `snAcKc` | `[album_id,page_token,null,auth_key]` (auth key null for your own albums). Items in response `[1]`, next token `[2]` (`""` on the last page), album record `[3]` (`[3][1]` title, `[3][21]` item count). Item: `[album_item_id,[thumb,w,h,…],taken_ms,dedup_key,tz_offset_ms,uploaded_ms,…]`. The album item ID differs from the library media key but `fDcn4b`/`VrseUb` accept it; the dedup key is the same. |
 | Edit date & time (**write**) | `DaSgWe` | `[[[dedup_key,taken_seconds,utc_offset_seconds],…]]`: **seconds**, not ms (checked live Nov 2026: seconds landed on the exact time). `dedup_key` is extended-record field 11 (also `VrseUb` `[0][3]`, list/album item `[3]`). Several items per request (the CLI sends ≤50). Reply `[]`; confirm by re-reading `fDcn4b` fields 3/4 (taken ms / offset ms). Sub-second precision is lost. |
 | Tag a face (**write**) | `k9FTge` | `[[null,media_key],[[[face_id],[group_id]]],[[null×20,[]]],[[],[null,null,[null,1]]]]`; `media_key` is extended-record field 11. Response `[0][0]` is the updated photo record; its field `[1][22]` must link `group_id` to `face_id`. |
+| New person from a face (**write**) | `k9FTge` | Same request with the face entry `[[face_id],null,[[0]]]` (Edit faces > Add > "Create new person or pet" > Create > Done; Create itself sends nothing). Google makes a new, unnamed face group. The CLI finds it by comparing the face's field-20 cluster links before and after (re-read with `fDcn4b`), then names it with `fJT8fe`. Captured Nov 2026 with the request blocked before it reached Google. |
+| Remove a face's person (**write**) | `k9FTge` | Same request with the face entry `[[face_id],null,null,[]]` (red minus on the face > Done). Confirmed by re-reading `fDcn4b`. Captured Nov 2026 with the request blocked. |
+| Name / rename a person (**write**) | `fJT8fe` | `[[group_id],name,null,null,null,[[photo_id],…]]` (person page > More options > Edit name label > Done). The web client listed the 12 photos it was showing for the person; the CLI sends up to 12 of the person's photos (the one photo for a new person). Confirmed by re-reading `yQelMe`. Captured Nov 2026 with the request blocked. |
+| Add an undetected face | none | Not available on the web (checked Nov 2026): Edit faces lists only detected faces ("Available to add"), and a photo without detected faces has no People section. |
 
 Extended-photo record positions used by `inspect`: filename 2, capture timestamp 3,
 timezone offset 4, bytes 5, dimensions 6–7, coordinates 9/13, people 18, albums 19,
@@ -48,8 +52,10 @@ Field 18 can name a group whose linked face is absent from field 21; such tags a
 reported under `people` only.
 
 The web client sends `k9FTge` when "Edit faces" is confirmed with Done; picking a
-person in the dialog sends nothing by itself. Removing a face and renaming groups
-use other, unmapped requests.
+person, creating a new person, or pressing the red minus sends nothing by itself.
+Write payloads for new person, remove and rename were captured by routing the
+browser's batchexecute requests through a filter that aborted every non-read RPC,
+so nothing reached Google; their replies are not yet recorded.
 
 Parsers support sparse trailing field objects. Tests must use synthetic values
 and cover missing/unknown fields, malformed data, and identity boundaries. For

@@ -681,9 +681,43 @@ impl PhotosClient {
         protocol::parse_inspection(&ext, &info, id, self.session.account_index)
     }
     pub fn photo_faces(&mut self, id: &str) -> Result<protocol::PhotoFaces> {
+        Ok(self.photo_faces_raw(id)?.0)
+    }
+    /// The parsed faces plus the raw extended record (for `protocol::face_clusters`).
+    pub fn photo_faces_raw(&mut self, id: &str) -> Result<(protocol::PhotoFaces, Value)> {
         check_id(id)?;
         let ext = self.rpc("fDcn4b", json!([id, 1, null, null, 1]))?;
-        protocol::parse_photo_faces(&ext, id)
+        Ok((protocol::parse_photo_faces(&ext, id)?, ext))
+    }
+    /// Send one "Edit faces > Done" change (`k9FTge`) for a detected face. The
+    /// caller confirms the result by re-reading the photo.
+    pub fn edit_face(
+        &mut self,
+        photo: &protocol::PhotoFaces,
+        face_id: &str,
+        edit: protocol::FaceEdit,
+    ) -> Result<()> {
+        let payload = protocol::face_edit_payload(&photo.media_key, face_id, edit);
+        let data = self.rpc("k9FTge", payload)?;
+        protocol::confirm_face_edit_reply(&data, &photo.id)
+    }
+    /// Set a face group's name (`fJT8fe`, person page "Edit name label" > Done).
+    /// The caller confirms the result by re-reading `people`.
+    pub fn rename_person(
+        &mut self,
+        group_id: &str,
+        name: &str,
+        photo_ids: &[String],
+    ) -> Result<()> {
+        check_id(group_id).context("Invalid face-group ID")?;
+        if name.trim().is_empty() {
+            bail!("The person name cannot be empty");
+        }
+        self.rpc(
+            "fJT8fe",
+            protocol::rename_person_payload(group_id, name, photo_ids),
+        )?;
+        Ok(())
     }
     /// Resolve exactly one existing face group for a write, by unique name or exact ID.
     pub fn resolve_person(

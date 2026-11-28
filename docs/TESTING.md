@@ -32,6 +32,9 @@ Google account, location history, or real photographs are supplied to CI.
   with every ID, name, URL and timestamp replaced by synthetic values.
 - `tag` requires one face and one existing person, refuses ambiguous names, and
   fails before authentication on invalid IDs or flag combinations.
+- `person-create`, `untag` and `person-rename` payloads equal recorded (blocked,
+  never sent) web-client requests; the new face group is found by diffing the
+  face's cluster links and is never guessed; duplicate or empty names are refused.
 - Help documents the query tactics, long-list limits, cursor continuation,
   inspection fields, session lifetime, and platform-appropriate refresh commands.
 - Session portability, file permissions, secret-free errors, and download
