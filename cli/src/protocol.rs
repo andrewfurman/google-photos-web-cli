@@ -519,18 +519,34 @@ pub fn parse_people(rows: &Value) -> Result<Vec<Person>> {
     }
     Ok(people)
 }
-pub fn people_index(data: &Value) -> Result<Vec<Person>> {
-    let sections = field(data, 1)
-        .as_array()
-        .context("Google returned an unexpected people index")?;
+pub fn people_payload(token: Option<&str>) -> Value {
+    json!([token, null, null, [[1, null, 1]]])
+}
+pub fn people_page(data: &Value, is_first_page: bool) -> Result<(Vec<Person>, Option<String>)> {
+    let next_token = string(field(data, 0));
+    let sections = match field(data, 1).as_array() {
+        Some(sections) => sections,
+        None if !is_first_page => return Ok((Vec::new(), next_token)),
+        None => bail!("Google returned an unexpected people index"),
+    };
     for section in sections {
         if field(section, 0).as_u64() == Some(1) {
-            return parse_people(field(section, 1));
+            let rows = field(section, 1);
+            if rows.is_null() {
+                return Ok((Vec::new(), next_token));
+            }
+            return Ok((parse_people(rows)?, next_token));
         }
+    }
+    if !is_first_page {
+        return Ok((Vec::new(), next_token));
     }
     bail!(
         "Google did not return face groups for this account; check face grouping in Google Photos"
     )
+}
+pub fn people_index(data: &Value) -> Result<Vec<Person>> {
+    Ok(people_page(data, true)?.0)
 }
 /// Structured face-group filter captured from Google's People & Pets navigation.
 pub fn keyword_search_payload(query: &str, token: Option<&str>) -> Value {
@@ -1047,6 +1063,22 @@ mod inspection_tests {
             ]]
         ]);
         assert_eq!(people_index(&index).unwrap()[0].id, "group-alice-123");
+        let (page1, next1) = people_page(&index, true).unwrap();
+        assert_eq!(page1[0].id, "group-alice-123");
+        assert_eq!(next1.as_deref(), Some("opaque"));
+        assert_eq!(
+            people_payload(Some("opaque")),
+            json!(["opaque", null, null, [[1, null, 1]]])
+        );
+        // Sparse continuation pages may have empty/null sections before the final page.
+        let (empty_page, next2) = people_page(&json!(["next-2", []]), false).unwrap();
+        assert!(empty_page.is_empty());
+        assert_eq!(next2.as_deref(), Some("next-2"));
+        let (last_page, next3) = people_page(&json!([null, null]), false).unwrap();
+        assert!(last_page.is_empty());
+        assert!(next3.is_none());
+        // First page still rejects missing face-group sections.
+        assert!(people_page(&json!([null, []]), true).is_err());
         let payload = person_search_payload("group-alice-123", Some("next"));
         assert!(payload[0].is_null());
         assert!(payload[7][0].is_null());

@@ -7,7 +7,7 @@ The baseline framing and metadata positions are credited in the third-party noti
 | Operation | RPC | Payload / returned fields |
 | --- | --- | --- |
 | Keyword search / bulk keyword paging | `EzkLib` | Query in payload `[7][0]`; result mode `[6]=2` selects the most-relevant set. `--sort recent` uses mode 1, the browser’s recent matching set. Paging limits are independent of mode. The legacy three-field query form is not used. |
-| Named face groups | `yQelMe` | `[null,null,null,[[1,null,1]]]`; section type 1 under response `[1]` contains face groups. |
+| Named face groups | `yQelMe` | `[page_token,null,null,[[1,null,1]]]`; section type 1 under response `[1]` contains face groups (~500 per page), and response `[0]` is the next-page token (`null` on the last page). Google returns named groups before unnamed ones, and trailing unnamed pages may be empty before the final `null` token. Named-only lookups stop once a non-empty page has no named groups; `--include-unnamed` follows all pages. |
 | People-only search | `EzkLib` | Selected face-group ID in filter `[7][1][0][0][0][0][1]`; mode 1 matches the People & Pets navigation's recent results. |
 | Keyword plus person | `EzkLib` + `fDcn4b` | Fetch relevant keyword results and verify each result's per-photo face-group IDs locally. Google's mode 1 ignored the keyword in a combined filter, while mode 2 returned no matches for a known matching photo; neither is trusted for intersection. |
 | All selected people | `EzkLib` + batched `fDcn4b` | Seed from one face group (or text/date source), then require every selected ID in each photo's face metadata. Never rely on an unverified multi-face wire expression. |
