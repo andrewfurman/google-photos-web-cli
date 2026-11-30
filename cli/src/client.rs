@@ -671,8 +671,50 @@ impl PhotosClient {
     }
 
     pub fn people(&mut self) -> Result<Vec<protocol::Person>> {
-        let data = self.rpc("yQelMe", json!([null, null, null, [[1, null, 1]]]))?;
-        protocol::people_index(&data)
+        self.people_list(true)
+    }
+    /// Fetch face groups across all `yQelMe` pages.
+    /// When `include_unnamed` is false, stops once a non-empty page contains only unnamed
+    /// groups (Google returns named groups before unnamed ones).
+    pub fn people_list(&mut self, include_unnamed: bool) -> Result<Vec<protocol::Person>> {
+        self.people_list_with_deadline(include_unnamed, None)
+    }
+    fn people_list_with_deadline(
+        &mut self,
+        include_unnamed: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<protocol::Person>> {
+        const MAX_PEOPLE_PAGES: usize = 100;
+        let mut people = Vec::new();
+        let mut token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for page_num in 0..MAX_PEOPLE_PAGES {
+            let payload = protocol::people_payload(token.as_deref());
+            let data = if let Some(deadline) = deadline {
+                retry_search(deadline, |remaining| {
+                    self.rpc_with_timeout("yQelMe", &payload, remaining)
+                })?
+                .context("Search time limit reached while resolving people. Retry with the same filters and page token, if supplied")?
+            } else {
+                self.rpc("yQelMe", payload)?
+            };
+            let (page, next) = protocol::people_page(&data, page_num == 0)?;
+            let page_has_rows = !page.is_empty();
+            let page_has_named = page.iter().any(|p| p.name.is_some());
+            people.extend(page.into_iter().filter(|p| seen_ids.insert(p.id.clone())));
+            if !include_unnamed && page_has_rows && !page_has_named {
+                break;
+            }
+            let Some(next) = next else {
+                break;
+            };
+            if !seen_tokens.insert(next.clone()) {
+                bail!("Google Photos repeated a people continuation token");
+            }
+            token = Some(next);
+        }
+        Ok(people)
     }
     pub fn inspect(&mut self, id: &str) -> Result<protocol::Inspection> {
         check_id(id)?;
@@ -691,8 +733,15 @@ impl PhotosClient {
         name: Option<&str>,
         id: Option<&str>,
     ) -> Result<protocol::Person> {
-        let index = self.people()?;
-        resolve_tag_target(&index, name, id)
+        let named = self.people_list(false)?;
+        match resolve_tag_target(&named, name, id) {
+            Ok(person) => Ok(person),
+            Err(_) if name.is_none() && id.is_some() => {
+                let all = self.people_list(true)?;
+                resolve_tag_target(&all, name, id)
+            }
+            Err(err) => Err(err),
+        }
     }
     /// Assign a detected face to an existing face group (web "Edit faces" > Done).
     /// The caller must have checked the face and person; this sends one write.
@@ -761,12 +810,7 @@ impl PhotosClient {
         let index = if names.is_empty() && ids.is_empty() {
             Vec::new()
         } else {
-            let payload = json!([null, null, null, [[1, null, 1]]]);
-            let data = retry_search(deadline, |remaining| {
-                self.rpc_with_timeout("yQelMe", &payload, remaining)
-            })?
-            .context("Search time limit reached while resolving people. Retry with the same filters and page token, if supplied")?;
-            protocol::people_index(&data)?
+            self.people_list_with_deadline(false, Some(deadline))?
         };
         let people = resolve_people(&index, names, ids)?;
         self.search_filtered(query, people, options, token, deadline)
@@ -1481,6 +1525,148 @@ mod tests {
             3
         );
         assert_eq!(out, b"abc");
+    }
+    #[test]
+    fn people_list_paginates_beyond_first_page_and_stops_early_for_named_only() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+        };
+        let page1 = json!([
+            "tok-page-2",
+            [[
+                1,
+                [[
+                    ["group-alice-123"],
+                    ["thumb", null, null, null, null, "Alice Example"]
+                ]]
+            ]]
+        ]);
+        let page2 = json!([
+            "tok-page-3",
+            [[
+                1,
+                [
+                    [
+                        ["group-bob-456"],
+                        ["thumb", null, null, null, null, "Bob Example"]
+                    ],
+                    [["group-unnamed-1"], ["thumb", null, null, null, null, null]]
+                ]
+            ]]
+        ]);
+        let page3 = json!([
+            "tok-page-4",
+            [[
+                1,
+                [[["group-unnamed-2"], ["thumb", null, null, null, null, null]]]
+            ]]
+        ]);
+        let page4_empty = json!(["tok-page-5", []]);
+        let page5_last = json!([
+            null,
+            [[
+                1,
+                [
+                    [["group-unnamed-2"], ["thumb", null, null, null, null, null]],
+                    [["group-unnamed-3"], ["thumb", null, null, null, null, null]]
+                ]
+            ]]
+        ]);
+
+        // Test 1: include_unnamed = false stops after page 3 (unnamed-only) and finds page-2 named person.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let p1 = page1.clone();
+        let p2 = page2.clone();
+        let p3 = page3.clone();
+        let server = std::thread::spawn(move || {
+            for page in [p1, p2, p3] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains("rpcids=yQelMe"), "{line}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                let body = json!([["wrb.fr", "yQelMe", page.to_string()]]).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut client = PhotosClient {
+            http: Client::builder().no_proxy().build().unwrap(),
+            cookies: Arc::new(CookieStoreMutex::default()),
+            session: Session::new(&cookie_store::CookieStore::default(), 0, None).unwrap(),
+            globals: json!({"Im6cmf":"/_","FdrFJe":"","cfb2h":"","SNlM0e":""}),
+            last_request: Instant::now(),
+            rpc_endpoint: Some(endpoint),
+        };
+        let resolved = client.resolve_person(Some("Bob Example"), None).unwrap();
+        assert_eq!(resolved.id, "group-bob-456");
+        server.join().unwrap();
+
+        // Test 2: include_unnamed = true follows all pages, handles empty sparse pages, and deduplicates IDs.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for page in [page1, page2, page3, page4_empty, page5_last] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains("rpcids=yQelMe"), "{line}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                let body = json!([["wrb.fr", "yQelMe", page.to_string()]]).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        client.rpc_endpoint = Some(endpoint);
+        let all = client.people_list(true).unwrap();
+        let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "group-alice-123",
+                "group-bob-456",
+                "group-unnamed-1",
+                "group-unnamed-2",
+                "group-unnamed-3",
+            ]
+        );
+        server.join().unwrap();
     }
 }
 

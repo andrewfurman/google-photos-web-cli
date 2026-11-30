@@ -1532,7 +1532,7 @@ fn run(cli: Cli) -> Result<()> {
             include_unnamed,
             json,
         } => with_saved(|client| {
-            let people = client.people()?;
+            let people = client.people_list(include_unnamed)?;
             let returned = people.len();
             let people = people
                 .into_iter()
