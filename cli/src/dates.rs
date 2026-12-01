@@ -81,6 +81,8 @@ pub enum Plan {
     KeepSpacing(NaiveDateTime),
     /// Every item moves by this much on its own wall clock (offset unchanged).
     Shift(Shift),
+    /// Keep each item's current wall-clock time and apply a new time zone or UTC offset.
+    SetZone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -295,6 +297,17 @@ pub fn plan(items: &[DatedItem], how: &Plan, zone: Zone) -> Result<Vec<Target>> 
                 .and_then(|t| t.checked_add_signed(Duration::seconds(shift.seconds)))
                 .context("The shifted date is out of range")?;
                 Ok(target(moved, offset))
+            })
+            .collect(),
+        Plan::SetZone => items
+            .iter()
+            .map(|item| {
+                let current_offset = own_offset(item);
+                let local = DateTime::<Utc>::from_timestamp_millis(item.taken_ms)
+                    .context("Google returned an impossible capture time")?
+                    .with_timezone(&current_offset)
+                    .naive_local();
+                Ok(target(local, offset_for_local(zone, local, item)?))
             })
             .collect(),
     }

@@ -1,6 +1,6 @@
 use crate::{
     auth::Session,
-    dates,
+    dates, metadata,
     protocol::{self, Photo, RateLimit, SessionExpired},
     upload,
 };
@@ -501,6 +501,70 @@ impl PhotosClient {
     pub fn set_dates(&mut self, changes: &[(&dates::DatedItem, dates::Target)]) -> Result<()> {
         for chunk in changes.chunks(dates::WRITE_BATCH) {
             self.rpc("DaSgWe", dates::write_payload(chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Current editable metadata (date, offset, description, location, dedup key) of each photo
+    /// (`fDcn4b`, batched; read-only). One unreadable photo fails only its own entry.
+    pub fn metadata_items(&mut self, ids: &[String]) -> Result<Vec<Result<metadata::MetadataItem>>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(20) {
+            for id in chunk {
+                check_id(id)?;
+            }
+            let payloads: Vec<Value> = chunk
+                .iter()
+                .map(|id| json!([id, 1, null, null, 1]))
+                .collect();
+            match self.rpc_batch("fDcn4b", &payloads) {
+                Ok(values) => out.extend(
+                    values
+                        .iter()
+                        .zip(chunk)
+                        .map(|(ext, id)| metadata::parse_metadata(ext, id)),
+                ),
+                Err(error) if error.is::<protocol::RpcRejected>() => {
+                    for (id, payload) in chunk.iter().zip(payloads) {
+                        out.push(match self.rpc("fDcn4b", payload) {
+                            Ok(ext) => metadata::parse_metadata(&ext, id),
+                            Err(e) if e.is::<protocol::RpcRejected>() => {
+                                Err(e.context("Google Photos could not read this photo"))
+                            }
+                            Err(e) => return Err(e),
+                        });
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Set or clear a photo's description/caption (`AQNOFd`; a write).
+    /// Pass `""` to clear the description. Caller confirms by re-reading `fDcn4b`.
+    pub fn set_description(&mut self, dedup_key: &str, description: &str) -> Result<()> {
+        self.rpc(
+            "AQNOFd",
+            metadata::description_payload(dedup_key, description),
+        )?;
+        Ok(())
+    }
+
+    /// Set geographic coordinates on one or more photos (`EtUHOe`; a write).
+    /// Caller confirms by re-reading `fDcn4b`.
+    pub fn set_location(&mut self, dedup_keys: &[&str], geo: &metadata::GeoPoint) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::LOCATION_WRITE_BATCH) {
+            self.rpc("EtUHOe", metadata::set_location_payload(chunk, geo))?;
+        }
+        Ok(())
+    }
+
+    /// Clear location data on one or more photos (`EtUHOe`; a write).
+    /// Caller confirms by re-reading `fDcn4b`.
+    pub fn clear_location(&mut self, dedup_keys: &[&str]) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::LOCATION_WRITE_BATCH) {
+            self.rpc("EtUHOe", metadata::clear_location_payload(chunk))?;
         }
         Ok(())
     }

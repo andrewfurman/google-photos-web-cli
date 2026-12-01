@@ -19,13 +19,16 @@ fn help_explains_auth_search_download_and_refresh_without_authenticating() {
         "EXAMPLES:",
         "FIRST-TIME SETUP",
         "SAFETY:",
-        "help search",
+        "help edit",
         "--all",
         "--from",
         "upload FILE...",
         "album-create NAME",
         "album-rename NEW_TITLE",
         "set-date PHOTO_ID...",
+        "edit PHOTO_ID...",
+        "tag face PHOTO_ID",
+        "tag list PHOTO_ID",
         "--keep-spacing",
     ] {
         assert!(text.contains(phrase), "missing {phrase}");
@@ -43,9 +46,16 @@ fn help_explains_auth_search_download_and_refresh_without_authenticating() {
         vec!["help", "album-rename"],
         vec!["upload", "--help"],
         vec!["help", "upload"],
+        vec!["edit", "--help"],
+        vec!["help", "edit"],
+        vec!["metadata", "--help"],
         vec!["set-date", "--help"],
         vec!["help", "set-date"],
         vec!["tag", "--help"],
+        vec!["tag", "face", "--help"],
+        vec!["tag", "add", "--help"],
+        vec!["tag", "list", "--help"],
+        vec!["tag", "people", "--help"],
         vec!["auth", "export", "--help"],
         vec!["auth", "import", "--help"],
         vec!["auth", "keepalive", "--help"],
@@ -64,11 +74,13 @@ fn invalid_inputs_fail_before_accessing_keychain() {
         vec!["search", "beach", "--limit", "0"],
         vec!["download", "../../secret"],
         vec!["inspect", "../../secret"],
-        vec!["tag", "../../secret", "--face", "0", "--person", "Alice"],
-        vec!["tag", "AF1QipSyntheticPhoto", "--person", "Alice"],
-        vec!["tag", "AF1QipSyntheticPhoto", "--face", "0"],
+        vec!["tag", "face", "../../secret", "--face", "0", "--person", "Alice"],
+        vec!["tag", "face", "AF1QipSyntheticPhoto", "--person", "Alice"],
+        vec!["tag", "face", "AF1QipSyntheticPhoto", "--face", "0"],
+        vec!["tag", "list", "../../secret"],
         vec![
             "tag",
+            "face",
             "AF1QipSyntheticPhoto",
             "--face",
             "0",
@@ -79,6 +91,7 @@ fn invalid_inputs_fail_before_accessing_keychain() {
         ],
         vec![
             "tag",
+            "face",
             "AF1QipSyntheticPhoto",
             "--face",
             "0",
@@ -87,6 +100,13 @@ fn invalid_inputs_fail_before_accessing_keychain() {
             "--person-id",
             "B",
         ],
+        vec!["edit", "AF1QipSyntheticPhoto"],
+        vec!["edit", "--description", "Hello"],
+        vec!["edit", "AF1QipSyntheticPhoto", "--lat", "39.49"],
+        vec!["edit", "AF1QipSyntheticPhoto", "--lat", "95", "--lon", "-117"],
+        vec!["edit", "AF1QipSyntheticPhoto", "--lat", "39.49", "--lon", "-117.07", "--clear-location"],
+        vec!["edit", "AF1QipSyntheticPhoto", "--description", "Hi", "--clear-description"],
+        vec!["edit", "../../secret", "--description", "Hi"],
         vec!["auth", "export"],
         vec!["upload"],
         vec!["upload", "a.jpg", "--create-album"],
@@ -214,14 +234,33 @@ fn detailed_help_documents_filters_pagination_metadata_and_session_refresh() {
             ],
         ),
         (
-            vec!["help", "tag"],
+            vec!["help", "tag", "face"],
             vec![
                 "--dry-run",
                 "--force",
                 "--person-id",
                 "--face-id",
                 "already tagged",
-                "google-photos-web-cli inspect",
+                "tag list",
+            ],
+        ),
+        (
+            vec!["help", "edit"],
+            vec![
+                "--date",
+                "--tz",
+                "--offset",
+                "--shift",
+                "--lat",
+                "--lon",
+                "--clear-location",
+                "--description",
+                "--clear-description",
+                "--dry-run",
+                "--json",
+                "EtUHOe",
+                "AQNOFd",
+                "DaSgWe",
             ],
         ),
         (
@@ -393,10 +432,12 @@ fn album_add_requires_explicit_action_and_deduplicates_the_dry_run() {
 fn upload_and_album_create_are_listed_as_writes_and_document_every_flag() {
     let text = String::from_utf8(bin().arg("--help").output().unwrap().stdout).unwrap();
     let writes = text
-        .split("Change (writes to your library)")
+        .split("Edit metadata (writes to your library)")
         .nth(1)
         .unwrap();
     let writes = writes.split("EXAMPLES:").next().unwrap();
+    assert!(writes.contains("edit PHOTO_ID..."));
+    assert!(writes.contains("tag face PHOTO_ID"));
     assert!(writes.contains("upload FILE..."));
     assert!(writes.contains("album-create NAME"));
     assert!(writes.contains("album-rename NEW_TITLE"));
@@ -404,8 +445,9 @@ fn upload_and_album_create_are_listed_as_writes_and_document_every_flag() {
         .split("Read (never changes your library)")
         .nth(1)
         .unwrap();
-    let reads = reads.split("Change (writes").next().unwrap();
+    let reads = reads.split("Edit metadata (writes").next().unwrap();
     assert!(!reads.contains("album-rename"));
+    assert!(!reads.contains("edit PHOTO_ID"));
     for (command, flags) in [
         (
             "upload",
