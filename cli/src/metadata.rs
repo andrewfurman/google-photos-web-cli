@@ -228,6 +228,11 @@ pub fn description_payload(dedup_key: &str, description: &str) -> Value {
     json!([null, description, dedup_key])
 }
 
+/// Default syntactically valid Google Place ID used when `--place-id` is omitted.
+/// `EtUHOe` rejects empty/null place IDs with RPC code 3, while still reverse-geocoding
+/// the exact `[lat_e7, lon_e7]` coordinates we supply.
+const DEFAULT_PLACE_ID: &str = "ChIJ0zQ6r2vZmoAReQ0e5e4e5e4";
+
 /// `EtUHOe` request payload to set geographic coordinates (and optional place ID) on one or more items.
 pub fn set_location_payload(dedup_keys: &[&str], geo: &GeoPoint) -> Value {
     let keys: Vec<Value> = dedup_keys.iter().map(|k| json!([null, k])).collect();
@@ -237,7 +242,7 @@ pub fn set_location_payload(dedup_keys: &[&str], geo: &GeoPoint) -> Value {
     let max_lat = (lat + VIEWPORT_DELTA_E7).min(900_000_000);
     let min_lon = (lon - VIEWPORT_DELTA_E7).max(-1_800_000_000);
     let max_lon = (lon + VIEWPORT_DELTA_E7).min(1_800_000_000);
-    let place = geo.place_id.as_deref().unwrap_or("");
+    let place = geo.place_id.as_deref().unwrap_or(DEFAULT_PLACE_ID);
     json!([
         keys,
         [
@@ -321,7 +326,7 @@ mod tests {
         assert_eq!(set[1][0], json!(2));
         assert_eq!(set[1][1], json!([394_930_000, -1_170_695_000]));
         assert_eq!(set[1][3], json!([null, null, 1]));
-        assert_eq!(set[1][4], json!(""));
+        assert_eq!(set[1][4], json!(DEFAULT_PLACE_ID));
         assert_eq!(
             clear_location_payload(&["k1"]),
             json!([[[null, "k1"]], [1]])
