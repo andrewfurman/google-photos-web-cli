@@ -44,6 +44,7 @@ COMMANDS:
     tag untag PHOTO_ID      Remove a face tag from a photo (alias: tag remove)
     tag replace PHOTO_ID    Replace an incorrectly tagged person with the right person (alias: tag retag)
     tag create-person ID    Create a new named person from a detected face (alias: tag create)
+    tag rename-person       Rename an existing person/face group (alias: tag rename)
     tag list PHOTO_ID       List detected faces and current person tags on a photo
     tag people              List named face groups (people) and their IDs
   Library & albums (writes to your library)
@@ -60,7 +61,6 @@ EXAMPLES:
   google-photos-web-cli upload IMG_0001.jpg clip.mp4 --album "Trip" --create-album
   google-photos-web-cli album-create "Trip 2026" --json
   google-photos-web-cli album-rename --album "Trip" "Trip 2026" --dry-run
-  google-photos-web-cli people --name Jane
   google-photos-web-cli inspect AF1QipExamplePhotoId --json
   google-photos-web-cli download AF1QipExamplePhotoId --dir ./photos
   google-photos-web-cli edit PHOTO_ID --date 1893-01-01 --tz America/Los_Angeles --lat 39.4930 --lon -117.0695 --description "Austin, NV" --dry-run
@@ -275,7 +275,7 @@ with --album/--album-id) and at least one metadata change:
 Every write is re-read via fDcn4b afterwards and verified. Use --dry-run to preview."#
     )]
     Edit(EditArgs),
-    /// Photo tagging commands: list, tag, untag, replace, and create people (writes to your library)
+    /// Photo tagging commands: list, tag, untag, replace, create, and rename people (writes to your library)
     #[command(
         after_help = r#"Examples:
   google-photos-web-cli tag list AF1QipExamplePhotoId
@@ -284,12 +284,14 @@ Every write is re-read via fDcn4b afterwards and verified. Use --dry-run to prev
   google-photos-web-cli tag untag AF1QipExamplePhotoId --person "Wrong Person" --dry-run
   google-photos-web-cli tag replace AF1QipExamplePhotoId --from "Wrong Person" --to "Right Person" --dry-run
   google-photos-web-cli tag create-person AF1QipExamplePhotoId --face 0 --name "New Person" --dry-run
+  google-photos-web-cli tag rename-person --person "Jane" --name "Jane Doe" --dry-run
 
 Subcommands:
   face (alias: add)              Assign a detected face to an existing named person
   untag (alias: remove)          Remove a face tag from a photo
   replace (alias: retag)         Replace an incorrectly tagged person with the right person
   create-person (alias: create)  Create a brand-new named person from a detected face
+  rename-person (alias: rename)  Rename an existing person/face group (or name an unnamed one)
   list                           Show detected faces, indices, boxes, and current tags
   people                         List Google's named face groups and their IDs"#
     )]
@@ -1021,6 +1023,19 @@ Creates a new face group from the selected face (k9FTge field 3) and names it
 'tag face' or 'tag replace' instead) or if the face is already tagged unless --force."#
     )]
     CreatePerson(CreatePersonArgs),
+    /// Rename an existing person/face group, or name an unnamed one (writes to your library)
+    #[command(
+        aliases = ["rename", "name"],
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag rename-person --person "Helene" --name "Helene Trolson Craig" --dry-run
+  google-photos-web-cli tag rename --person "Helene" --to "Helene Trolson Craig"
+  google-photos-web-cli tag rename-person --person-id AF1QipExampleGroupId --name "Full Name" --json
+
+Resolves the target face group by --person/--from or --person-id/--from-id and sends
+fJT8fe (PhotosSetNameTag) to update its display name across Google Photos. Refuses if
+a different person already has that exact name unless --force is passed."#
+    )]
+    RenamePerson(RenamePersonArgs),
     /// List detected faces, indices, boxes, and current person tags on a photo (read-only)
     #[command(
         after_help = "Examples:\n  google-photos-web-cli tag list AF1QipExamplePhotoId\n  google-photos-web-cli tag list AF1QipExamplePhotoId --json\n\nFaces are indexed left to right (0, 1, 2, …) for use with 'tag face --face N'."
@@ -1574,6 +1589,29 @@ struct CreatePersonArgs {
     json: bool,
 }
 
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("rename_target").required(true).args(["person", "person_id"]))]
+struct RenamePersonArgs {
+    /// Current name of the person to rename (must match one person)
+    #[arg(long, alias = "from", value_name = "PERSON")]
+    person: Option<String>,
+    /// Exact face-group ID to rename (works for unnamed groups too)
+    #[arg(long, alias = "from-id", value_name = "GROUP_ID")]
+    person_id: Option<String>,
+    /// New full name for this person/face group
+    #[arg(long, alias = "to", value_name = "NEW_NAME")]
+    name: String,
+    /// Allow renaming even if another person already has this name
+    #[arg(long)]
+    force: bool,
+    /// Preview the rename request without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
 fn run_tag_untag(client: &mut PhotosClient, args: &UntagArgs) -> Result<()> {
     let photo = client.photo_faces(&args.id)?;
     let face = match (&args.face, &args.face_id, &args.person, &args.person_id) {
@@ -1826,6 +1864,80 @@ fn run_tag_create_person(client: &mut PhotosClient, args: &CreatePersonArgs) -> 
         created.id,
         face.index,
         photo.filename.as_deref().unwrap_or(&photo.id)
+    );
+    Ok(())
+}
+
+fn run_tag_rename_person(client: &mut PhotosClient, args: &RenamePersonArgs) -> Result<()> {
+    let new_name = args.name.trim();
+    if new_name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let person = client.resolve_person(args.person.as_deref(), args.person_id.as_deref())?;
+    let old_name = person.name.clone();
+    if old_name.as_deref() == Some(new_name) {
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "unchanged",
+                "person": person,
+                "previous_name": old_name,
+                "new_name": new_name,
+            }));
+        }
+        println!("Unchanged: {} is already named {:?}.", person.id, new_name);
+        return Ok(());
+    }
+    if !args.force {
+        let conflict = client
+            .people_list(false)?
+            .into_iter()
+            .find(|p| {
+                p.id != person.id
+                    && p.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(new_name))
+            });
+        if let Some(other) = conflict {
+            bail!(
+                "Another person named {:?} already exists ({}). Re-run with --force if you intend to use that name anyway.",
+                other.name.as_deref().unwrap_or(new_name),
+                other.id
+            );
+        }
+    }
+    let payload = google_photos_web_cli::protocol::set_person_name_payload(&person.id, new_name);
+    if args.dry_run {
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "dry_run",
+                "person": person,
+                "previous_name": old_name,
+                "new_name": new_name,
+                "request": {"rpcid": "fJT8fe", "payload": payload},
+            }));
+        }
+        println!(
+            "Dry run: would rename {} ({}) to {:?}.",
+            old_name.as_deref().unwrap_or("unnamed"),
+            person.id,
+            new_name
+        );
+        return Ok(());
+    }
+    let confirmed_id = client.set_person_name(&person.id, new_name)?;
+    if args.json {
+        return print_json(&serde_json::json!({
+            "status": "renamed",
+            "id": confirmed_id,
+            "previous_name": old_name,
+            "new_name": new_name,
+        }));
+    }
+    println!(
+        "Renamed {} ({}) to {:?}.",
+        old_name.as_deref().unwrap_or("unnamed"),
+        confirmed_id,
+        new_name
     );
     Ok(())
 }
@@ -2514,6 +2626,12 @@ fn run(cli: Cli) -> Result<()> {
             TagCommand::CreatePerson(args) => {
                 client::check_id(&args.id)?;
                 with_saved(|client| run_tag_create_person(client, &args))?;
+            }
+            TagCommand::RenamePerson(args) => {
+                if let Some(pid) = args.person_id.as_deref() {
+                    client::check_id(pid)?;
+                }
+                with_saved(|client| run_tag_rename_person(client, &args))?;
             }
             TagCommand::List { id, json } => {
                 client::check_id(&id)?;
