@@ -351,7 +351,9 @@ google-photos-web-cli tag list PHOTO_ID                                        #
 google-photos-web-cli tag people --name Emma                                   # named face groups and IDs
 google-photos-web-cli tag face PHOTO_ID --face 0 --person "Emma Example" --dry-run
 google-photos-web-cli tag face PHOTO_ID --face 0 --person "Emma Example"       # alias: tag add
-google-photos-web-cli tag face PHOTO_ID --face-id FACE_ID --person-id GROUP_ID --json
+google-photos-web-cli tag untag PHOTO_ID --person "Wrong Person" --dry-run     # alias: tag remove
+google-photos-web-cli tag replace PHOTO_ID --from "Wrong Person" --to "Right Person"  # alias: tag retag
+google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "New Person"  # alias: tag create
 ```
 
 - `tag face` (alias `tag add`) assigns one detected face to an existing face group, the same edit as Info → People → Edit faces → Add → person → Done on photos.google.com.

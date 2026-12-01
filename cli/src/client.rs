@@ -808,7 +808,8 @@ impl PhotosClient {
         }
     }
     /// Assign a detected face to an existing face group (web "Edit faces" > Done).
-    /// The caller must have checked the face and person; this sends one write.
+    /// The caller must have checked the face and person; this sends one write and confirms
+    /// from the response or by re-reading `fDcn4b`.
     pub fn tag_face(
         &mut self,
         photo: &protocol::PhotoFaces,
@@ -817,7 +818,93 @@ impl PhotosClient {
     ) -> Result<()> {
         let payload = protocol::tag_face_payload(&photo.media_key, face_id, person_id);
         let data = self.rpc("k9FTge", payload)?;
-        protocol::confirm_face_tag(&data, &photo.id, face_id, person_id)
+        if protocol::confirm_face_tag(&data, &photo.id, face_id, person_id).is_ok() {
+            return Ok(());
+        }
+        let refreshed = self.photo_faces(&photo.id)?;
+        let linked = refreshed
+            .faces
+            .iter()
+            .find(|f| f.face_id == face_id)
+            .and_then(|f| f.person.as_ref())
+            .is_some_and(|p| p.id == person_id);
+        if !linked {
+            bail!("Google accepted the request but did not report the face as tagged; check with 'google-photos-web-cli inspect'");
+        }
+        Ok(())
+    }
+    /// Remove a detected face from its current face group (`k9FTge` assignment field 4)
+    /// and confirm by re-reading `fDcn4b`.
+    pub fn untag_face(
+        &mut self,
+        photo: &protocol::PhotoFaces,
+        face_id: &str,
+        previous_person_id: Option<&str>,
+    ) -> Result<()> {
+        let payload = protocol::untag_face_payload(&photo.media_key, face_id);
+        let data = self.rpc("k9FTge", payload)?;
+        if protocol::confirm_face_untag(&data, &photo.id, face_id, previous_person_id).is_ok() {
+            return Ok(());
+        }
+        let refreshed = self.photo_faces(&photo.id)?;
+        let face = refreshed.faces.iter().find(|f| f.face_id == face_id);
+        let still_linked = face.is_some_and(|f| match (previous_person_id, &f.person) {
+            (Some(prev), Some(now)) => now.id == prev,
+            (None, Some(_)) => true,
+            _ => false,
+        });
+        if still_linked {
+            bail!("Google accepted the untag request but still reports the face as tagged; check with 'google-photos-web-cli inspect'");
+        }
+        Ok(())
+    }
+    /// Name an existing (e.g. unnamed) face group (`fJT8fe` / `PhotosSetNameTag`).
+    pub fn set_person_name(&mut self, group_id: &str, name: &str) -> Result<String> {
+        let payload = protocol::set_person_name_payload(group_id, name);
+        let data = self.rpc("fJT8fe", payload)?;
+        Ok(protocol::parse_set_person_name_response(&data, group_id))
+    }
+    /// Create a brand-new face group from a detected face (`k9FTge` field 3) and name it (`fJT8fe`).
+    /// If the face is already assigned to an unnamed face group, names that group directly.
+    pub fn create_person_from_face(
+        &mut self,
+        photo: &protocol::PhotoFaces,
+        face_id: &str,
+        name: &str,
+    ) -> Result<protocol::Person> {
+        let existing_unnamed = photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == face_id)
+            .and_then(|f| f.person.as_ref())
+            .filter(|p| p.name.is_none())
+            .map(|p| p.id.clone());
+
+        let created_id = if let Some(id) = existing_unnamed {
+            id
+        } else {
+            let create_payload = protocol::create_face_group_payload(&photo.media_key, face_id);
+            let create_data = self.rpc("k9FTge", create_payload)?;
+            match protocol::parse_created_face_group(&create_data, &photo.id, face_id) {
+                Ok(id) => id,
+                Err(_) => {
+                    let refreshed = self.photo_faces(&photo.id)?;
+                    refreshed
+                        .faces
+                        .iter()
+                        .find(|f| f.face_id == face_id)
+                        .and_then(|f| f.person.as_ref())
+                        .map(|p| p.id.clone())
+                        .context("Google accepted the new-person request but did not attach a face group; check with 'google-photos-web-cli inspect'")?
+                }
+            }
+        };
+
+        let final_id = self.set_person_name(&created_id, name)?;
+        Ok(protocol::Person {
+            id: final_id,
+            name: Some(name.to_owned()),
+        })
     }
     pub fn search(
         &mut self,

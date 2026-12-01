@@ -41,6 +41,9 @@ COMMANDS:
     set-date PHOTO_ID...    Shortcut for date/time edits only (or a whole --album)
   Photo tagging (writes to your library)
     tag face PHOTO_ID       Tag a detected face with an existing person (alias: tag add)
+    tag untag PHOTO_ID      Remove a face tag from a photo (alias: tag remove)
+    tag replace PHOTO_ID    Replace an incorrectly tagged person with the right person (alias: tag retag)
+    tag create-person ID    Create a new named person from a detected face (alias: tag create)
     tag list PHOTO_ID       List detected faces and current person tags on a photo
     tag people              List named face groups (people) and their IDs
   Library & albums (writes to your library)
@@ -51,9 +54,7 @@ COMMANDS:
 
 EXAMPLES:
   google-photos-web-cli search "birthday cake"
-  google-photos-web-cli search "Paris October 2026" --limit 50
-  google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31
-  google-photos-web-cli search beach --all --json > results.json
+  google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31 --all --json
   google-photos-web-cli albums --json
   google-photos-web-cli album-add AF1QipExamplePhotoId --album "Artwork" --dry-run
   google-photos-web-cli upload IMG_0001.jpg clip.mp4 --album "Trip" --create-album
@@ -63,10 +64,9 @@ EXAMPLES:
   google-photos-web-cli inspect AF1QipExamplePhotoId --json
   google-photos-web-cli download AF1QipExamplePhotoId --dir ./photos
   google-photos-web-cli edit PHOTO_ID --date 1893-01-01 --tz America/Los_Angeles --lat 39.4930 --lon -117.0695 --description "Austin, NV" --dry-run
-  google-photos-web-cli edit PHOTO_ID --tz America/New_York --dry-run
   google-photos-web-cli set-date --album "Trip" --date 2026-11-22T10:00 --keep-spacing --dry-run
-  google-photos-web-cli tag list AF1QipExamplePhotoId
   google-photos-web-cli tag face AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+  google-photos-web-cli tag replace AF1QipExamplePhotoId --from "Wrong Name" --to "Jane Doe" --dry-run
 
 MORE HELP:  google-photos-web-cli <command> --help   (or: help <command>, e.g. help edit)
 OUTPUT:     readable text by default; --json on search, people, inspect, download,
@@ -275,19 +275,23 @@ with --album/--album-id) and at least one metadata change:
 Every write is re-read via fDcn4b afterwards and verified. Use --dry-run to preview."#
     )]
     Edit(EditArgs),
-    /// Photo tagging commands: list detected faces, list people, and tag faces (writes to your library)
+    /// Photo tagging commands: list, tag, untag, replace, and create people (writes to your library)
     #[command(
         after_help = r#"Examples:
   google-photos-web-cli tag list AF1QipExamplePhotoId
   google-photos-web-cli tag people --name Jane
-  google-photos-web-cli tag face AF1QipExamplePhotoId --face 1 --person "Jane Doe" --dry-run
-  google-photos-web-cli tag face AF1QipExamplePhotoId --face 1 --person "Jane Doe"
-  google-photos-web-cli tag add AF1QipExamplePhotoId --face-id FACE_ID --person-id GROUP_ID --json
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+  google-photos-web-cli tag untag AF1QipExamplePhotoId --person "Wrong Person" --dry-run
+  google-photos-web-cli tag replace AF1QipExamplePhotoId --from "Wrong Person" --to "Right Person" --dry-run
+  google-photos-web-cli tag create-person AF1QipExamplePhotoId --face 0 --name "New Person" --dry-run
 
 Subcommands:
-  face (alias: add)   Assign a detected face to an existing named person
-  list                Show detected faces, indices, boxes, and current tags on a photo
-  people              List Google's named face groups and their IDs"#
+  face (alias: add)              Assign a detected face to an existing named person
+  untag (alias: remove)          Remove a face tag from a photo
+  replace (alias: retag)         Replace an incorrectly tagged person with the right person
+  create-person (alias: create)  Create a brand-new named person from a detected face
+  list                           Show detected faces, indices, boxes, and current tags
+  people                         List Google's named face groups and their IDs"#
     )]
     Tag {
         #[command(subcommand)]
@@ -979,6 +983,44 @@ A face that is already tagged is refused unless --force; a face already tagged
 with the same person is left unchanged. New people cannot be created here."#
     )]
     Face(TagArgs),
+    /// Remove a face tag from a photo (writes to your library)
+    #[command(
+        alias = "remove",
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag untag PHOTO_ID --person "Wrong Person" --dry-run
+  google-photos-web-cli tag untag PHOTO_ID --face 0 --dry-run
+  google-photos-web-cli tag untag PHOTO_ID --face-id FACE_ID --json
+
+Select the face by --face N, --face-id ID, --person NAME, or --person-id ID.
+Sends k9FTge (assignment field 4) to detach the face from its current face group
+and confirms the face is no longer linked to that person."#
+    )]
+    Untag(UntagArgs),
+    /// Replace an incorrectly tagged person with the right person in one command (writes to your library)
+    #[command(
+        alias = "retag",
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag replace PHOTO_ID --from "Ruth Lorella Trolson" --to "Regina Trolson" --dry-run
+  google-photos-web-cli tag replace PHOTO_ID --from "Ruth Lorella Trolson" --to "Regina Trolson"
+  google-photos-web-cli tag replace PHOTO_ID --from-id WRONG_ID --to-id RIGHT_ID --json
+
+Finds the face on PHOTO_ID currently tagged as --from/--from-id and reassigns it
+to --to/--to-id in a single k9FTge request, confirmed from Google's response."#
+    )]
+    Replace(ReplaceTagArgs),
+    /// Create a brand-new named person from a detected face on a photo (writes to your library)
+    #[command(
+        aliases = ["create", "new-person"],
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "Josie Trolson" --dry-run
+  google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "Josie Trolson" --force
+  google-photos-web-cli tag create PHOTO_ID --face-id FACE_ID --name "Josie Trolson" --json
+
+Creates a new face group from the selected face (k9FTge field 3) and names it
+(fJT8fe). Refuses if a named person with that exact name already exists (use
+'tag face' or 'tag replace' instead) or if the face is already tagged unless --force."#
+    )]
+    CreatePerson(CreatePersonArgs),
     /// List detected faces, indices, boxes, and current person tags on a photo (read-only)
     #[command(
         after_help = "Examples:\n  google-photos-web-cli tag list AF1QipExamplePhotoId\n  google-photos-web-cli tag list AF1QipExamplePhotoId --json\n\nFaces are indexed left to right (0, 1, 2, …) for use with 'tag face --face N'."
@@ -1453,6 +1495,338 @@ fn run_tag_list(client: &mut PhotosClient, id: &str, json: bool) -> Result<()> {
             who
         );
     }
+    Ok(())
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("untag_target").required(true).args(["face", "face_id", "person", "person_id"]))]
+struct UntagArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Face index from 'tag list' or 'inspect' (0 = leftmost face)
+    #[arg(long)]
+    face: Option<usize>,
+    /// Exact face_id from 'tag list --json' or 'inspect --json'
+    #[arg(long)]
+    face_id: Option<String>,
+    /// Name of the person currently tagged on this photo to untag
+    #[arg(long)]
+    person: Option<String>,
+    /// Exact face-group ID currently tagged on this photo to untag
+    #[arg(long)]
+    person_id: Option<String>,
+    /// Preview the untag request without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("replace_from").required(true).args(["from", "from_id"]))]
+#[command(group = clap::ArgGroup::new("replace_to").required(true).args(["to", "to_id"]))]
+struct ReplaceTagArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Person currently (incorrectly) tagged on the photo
+    #[arg(long, value_name = "PERSON")]
+    from: Option<String>,
+    /// Face-group ID currently (incorrectly) tagged on the photo
+    #[arg(long, value_name = "GROUP_ID")]
+    from_id: Option<String>,
+    /// Existing person who should be tagged instead
+    #[arg(long, value_name = "PERSON")]
+    to: Option<String>,
+    /// Exact face-group ID who should be tagged instead
+    #[arg(long, value_name = "GROUP_ID")]
+    to_id: Option<String>,
+    /// Preview the replacement without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("create_face").required(true).args(["face", "face_id"]))]
+struct CreatePersonArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Face index from 'tag list' or 'inspect' (0 = leftmost face)
+    #[arg(long)]
+    face: Option<usize>,
+    /// Exact face_id from 'tag list --json' or 'inspect --json'
+    #[arg(long)]
+    face_id: Option<String>,
+    /// Full name for the new person/face group
+    #[arg(long)]
+    name: String,
+    /// Allow creating a new person even if this face is currently tagged as someone else
+    #[arg(long)]
+    force: bool,
+    /// Preview the create + name requests without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_tag_untag(client: &mut PhotosClient, args: &UntagArgs) -> Result<()> {
+    let photo = client.photo_faces(&args.id)?;
+    let face = match (&args.face, &args.face_id, &args.person, &args.person_id) {
+        (Some(n), _, _, _) => photo.faces.get(*n).with_context(|| {
+            format!(
+                "Photo has {} detected face(s); --face must be below that. Run 'google-photos-web-cli tag list {}'",
+                photo.faces.len(),
+                args.id
+            )
+        })?,
+        (_, Some(fid), _, _) => photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == *fid)
+            .with_context(|| {
+                format!(
+                    "No detected face {fid:?} in this photo. Run 'google-photos-web-cli tag list {} --json'",
+                    args.id
+                )
+            })?,
+        (_, _, name, id) => {
+            let target = client.resolve_person(name.as_deref(), id.as_deref())?;
+            let matches: Vec<&google_photos_web_cli::protocol::Face> = photo
+                .faces
+                .iter()
+                .filter(|f| f.person.as_ref().is_some_and(|p| p.id == target.id))
+                .collect();
+            match matches.as_slice() {
+                [only] => *only,
+                [] => bail!(
+                    "No face in {} is currently tagged as {} ({}). Run 'google-photos-web-cli tag list {}'",
+                    args.id,
+                    target.name.as_deref().unwrap_or("unnamed"),
+                    target.id,
+                    args.id
+                ),
+                _ => bail!(
+                    "Multiple faces in {} are tagged as {}; use --face N or --face-id",
+                    args.id,
+                    target.name.as_deref().unwrap_or(&target.id)
+                ),
+            }
+        }
+    };
+    let prev_id = face.person.as_ref().map(|p| p.id.as_str());
+    let status = if face.person.is_none() {
+        "already_untagged"
+    } else if args.dry_run {
+        "dry_run"
+    } else {
+        client.untag_face(&photo, &face.face_id, prev_id)?;
+        "untagged"
+    };
+    let payload = google_photos_web_cli::protocol::untag_face_payload(&photo.media_key, &face.face_id);
+    if args.json {
+        let mut value = serde_json::json!({
+            "status": status,
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "previous_person": face.person,
+        });
+        if status == "dry_run" {
+            value["request"] = serde_json::json!({"rpcid": "k9FTge", "payload": payload});
+        }
+        return print_json(&value);
+    }
+    match status {
+        "already_untagged" => println!("Face {} is already untagged; nothing changed.", face.index),
+        "dry_run" => println!(
+            "Dry run: would untag face {} ({}) from {}.",
+            face.index,
+            face.face_id,
+            face.person
+                .as_ref()
+                .and_then(|p| p.name.as_deref())
+                .unwrap_or("its current person")
+        ),
+        _ => println!(
+            "Untagged face {} in {}. Check with 'google-photos-web-cli tag list {}'.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            photo.id
+        ),
+    }
+    Ok(())
+}
+
+fn run_tag_replace(client: &mut PhotosClient, args: &ReplaceTagArgs) -> Result<()> {
+    let photo = client.photo_faces(&args.id)?;
+    let wrong = client.resolve_person(args.from.as_deref(), args.from_id.as_deref())?;
+    let right = client.resolve_person(args.to.as_deref(), args.to_id.as_deref())?;
+    if wrong.id == right.id {
+        bail!("--from and --to resolve to the same person ({})", right.id);
+    }
+    let matches: Vec<&google_photos_web_cli::protocol::Face> = photo
+        .faces
+        .iter()
+        .filter(|f| f.person.as_ref().is_some_and(|p| p.id == wrong.id))
+        .collect();
+    let face = match matches.as_slice() {
+        [only] => *only,
+        [] => bail!(
+            "No face in {} is currently tagged as {} ({}). Run 'google-photos-web-cli tag list {}'",
+            args.id,
+            wrong.name.as_deref().unwrap_or("unnamed"),
+            wrong.id,
+            args.id
+        ),
+        _ => bail!(
+            "Multiple faces in {} are tagged as {}; use 'tag face --face N --force'",
+            args.id,
+            wrong.name.as_deref().unwrap_or(&wrong.id)
+        ),
+    };
+    let payload = google_photos_web_cli::protocol::tag_face_payload(
+        &photo.media_key,
+        &face.face_id,
+        &right.id,
+    );
+    let status = if args.dry_run {
+        "dry_run"
+    } else {
+        client.tag_face(&photo, &face.face_id, &right.id)?;
+        "replaced"
+    };
+    if args.json {
+        let mut value = serde_json::json!({
+            "status": status,
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "from_person": wrong,
+            "to_person": right,
+        });
+        if status == "dry_run" {
+            value["request"] = serde_json::json!({"rpcid": "k9FTge", "payload": payload});
+        }
+        return print_json(&value);
+    }
+    let wrong_lbl = wrong.name.as_deref().unwrap_or(&wrong.id);
+    let right_lbl = right.name.as_deref().unwrap_or(&right.id);
+    if args.dry_run {
+        println!(
+            "Dry run: would replace face {} in {} from {} to {}.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            wrong_lbl,
+            right_lbl
+        );
+    } else {
+        println!(
+            "Replaced face {} in {} from {} to {}.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            wrong_lbl,
+            right_lbl
+        );
+    }
+    Ok(())
+}
+
+fn run_tag_create_person(client: &mut PhotosClient, args: &CreatePersonArgs) -> Result<()> {
+    let name = args.name.trim();
+    if name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let photo = client.photo_faces(&args.id)?;
+    let face = match (&args.face, &args.face_id) {
+        (Some(n), _) => photo.faces.get(*n).with_context(|| {
+            format!(
+                "Photo has {} detected face(s); --face must be below that. Run 'google-photos-web-cli tag list {}'",
+                photo.faces.len(),
+                args.id
+            )
+        })?,
+        (None, Some(fid)) => photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == *fid)
+            .with_context(|| {
+                format!(
+                    "No detected face {fid:?} in this photo. Run 'google-photos-web-cli tag list {} --json'",
+                    args.id
+                )
+            })?,
+        (None, None) => bail!("Choose --face N or --face-id ID"),
+    };
+    if let Some(current) = &face.person {
+        if current.name.is_some() && !args.force {
+            bail!(
+                "Face {} is already tagged as {}. Re-run with --force to move it to a new person {:?}",
+                face.index,
+                current.name.as_deref().unwrap_or(&current.id),
+                name
+            );
+        }
+    }
+    let existing = client
+        .people_list(false)?
+        .into_iter()
+        .find(|p| p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    if let Some(p) = existing {
+        bail!(
+            "A person named {:?} already exists ({}). Use 'tag face' or 'tag replace' instead",
+            p.name.as_deref().unwrap_or(name),
+            p.id
+        );
+    }
+    if args.dry_run {
+        let create_payload =
+            google_photos_web_cli::protocol::create_face_group_payload(&photo.media_key, &face.face_id);
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "dry_run",
+                "photo_id": photo.id,
+                "filename": photo.filename,
+                "face": face,
+                "name": name,
+                "previous_person": face.person,
+                "requests": [
+                    {"rpcid": "k9FTge", "payload": create_payload},
+                    {"rpcid": "fJT8fe", "payload": [["<new_group_id>"], name]}
+                ]
+            }));
+        }
+        println!(
+            "Dry run: would create new person {:?} from face {} ({}) in {}.",
+            name,
+            face.index,
+            face.face_id,
+            photo.filename.as_deref().unwrap_or(&photo.id)
+        );
+        return Ok(());
+    }
+    let created = client.create_person_from_face(&photo, &face.face_id, name)?;
+    if args.json {
+        return print_json(&serde_json::json!({
+            "status": "created",
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "person": created,
+            "previous_person": face.person,
+        }));
+    }
+    println!(
+        "Created person {:?} ({}) from face {} in {}.",
+        name,
+        created.id,
+        face.index,
+        photo.filename.as_deref().unwrap_or(&photo.id)
+    );
     Ok(())
 }
 
@@ -2128,6 +2502,18 @@ fn run(cli: Cli) -> Result<()> {
             TagCommand::Face(args) => {
                 client::check_id(&args.id)?;
                 with_saved(|client| run_tag(client, &args))?;
+            }
+            TagCommand::Untag(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_untag(client, &args))?;
+            }
+            TagCommand::Replace(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_replace(client, &args))?;
+            }
+            TagCommand::CreatePerson(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_create_person(client, &args))?;
             }
             TagCommand::List { id, json } => {
                 client::check_id(&id)?;
