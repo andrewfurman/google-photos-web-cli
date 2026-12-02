@@ -916,6 +916,38 @@ pub fn tag_face_payload(media_key: &str, face_id: &str, person_id: &str) -> Valu
         [[], [null, null, [null, 1]]]
     ])
 }
+
+/// `k9FTge` payload to untag (remove) a detected face from its current face group
+/// (`PhotosSetManualClusterAssignments` assignment oneof field 4 = empty message `[]`).
+pub fn untag_face_payload(media_key: &str, face_id: &str) -> Value {
+    let mut options = vec![Value::Null; 20];
+    options.push(json!([]));
+    json!([
+        [null, media_key],
+        [[[face_id], null, null, []]],
+        [options],
+        [[], [null, null, [null, 1]]]
+    ])
+}
+
+/// `k9FTge` payload to split/assign a detected face into a brand-new face group
+/// (`PhotosSetManualClusterAssignments` assignment oneof field 3 = `[[1]]`).
+pub fn create_face_group_payload(media_key: &str, face_id: &str) -> Value {
+    let mut options = vec![Value::Null; 20];
+    options.push(json!([]));
+    json!([
+        [null, media_key],
+        [[[face_id], null, [[1]]]],
+        [options],
+        [[], [null, null, [null, 1]]]
+    ])
+}
+
+/// `fJT8fe` (`PhotosFeService.PhotosSetNameTag`) payload to name a face group.
+pub fn set_person_name_payload(group_id: &str, name: &str) -> Value {
+    json!([[group_id], name])
+}
+
 /// Confirms that Google's updated record (`k9FTge` response `[0][0]`) links the
 /// face to the person. Anything else is an error, so a write is never assumed.
 pub fn confirm_face_tag(
@@ -940,6 +972,75 @@ pub fn confirm_face_tag(
         bail!("Google accepted the request but did not report the face as tagged; check with 'google-photos-web-cli inspect'");
     }
     Ok(())
+}
+
+/// Confirms that Google's updated record (`k9FTge` response `[0][0]`) no longer links
+/// `face_id` to `previous_person_id` (or to any cluster if `previous_person_id` is `None`).
+pub fn confirm_face_untag(
+    data: &Value,
+    photo_id: &str,
+    face_id: &str,
+    previous_person_id: Option<&str>,
+) -> Result<()> {
+    let record = field(field(data, 0), 0);
+    if field(record, 0).as_str() != Some(photo_id) {
+        bail!(
+            "Google's face-edit response did not describe this photo; check with 'google-photos-web-cli inspect'"
+        );
+    }
+    let still_linked = field(field(record, 1), 22).as_array().is_some_and(|links| {
+        links.iter().any(|link| {
+            let same_face = field(field(link, 1), 0).as_str() == Some(face_id);
+            match previous_person_id {
+                Some(prev) => same_face && field(field(link, 0), 0).as_str() == Some(prev),
+                None => same_face && field(field(link, 0), 0).as_str().is_some(),
+            }
+        })
+    });
+    if still_linked {
+        bail!("Google accepted the untag request but still reports the face as tagged; check with 'google-photos-web-cli inspect'");
+    }
+    Ok(())
+}
+
+/// Extracts the newly created face group ID from a `k9FTge` field-3 response.
+pub fn parse_created_face_group(data: &Value, photo_id: &str, face_id: &str) -> Result<String> {
+    let record = field(field(data, 0), 0);
+    if field(record, 0).as_str() != Some(photo_id) {
+        bail!(
+            "Google's face-edit response did not describe this photo; check with 'google-photos-web-cli inspect'"
+        );
+    }
+    // Prefer the new cluster list returned in response[1] (`_.ii(b, _.hw, 2)`), confirmed
+    // against record[1][22] face links.
+    let mut created_ids = Vec::new();
+    if let Some(clusters) = field(data, 1).as_array() {
+        for cluster in clusters {
+            if let Some(id) = string(field(field(cluster, 0), 0)) {
+                created_ids.push(id);
+            }
+        }
+    }
+    if let Some(links) = field(field(record, 1), 22).as_array() {
+        for link in links {
+            if field(field(link, 1), 0).as_str() == Some(face_id) {
+                if let Some(gid) = string(field(field(link, 0), 0)) {
+                    if created_ids.is_empty() || created_ids.contains(&gid) {
+                        return Ok(gid);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id) = created_ids.into_iter().next() {
+        return Ok(id);
+    }
+    bail!("Google accepted the new-person request but returned no new face group ID; check with 'google-photos-web-cli inspect'")
+}
+
+/// Extracts the confirmed face group ID from an `fJT8fe` (`PhotosSetNameTag`) response.
+pub fn parse_set_person_name_response(data: &Value, fallback_group_id: &str) -> String {
+    string(field(field(data, 1), 0)).unwrap_or_else(|| fallback_group_id.to_owned())
 }
 
 #[cfg(test)]
@@ -1478,5 +1579,46 @@ mod album_tests {
         );
         assert!(created_album_id(&json!([])).is_err());
         assert!(created_album_id(&json!([["../bad"]])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod face_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn untag_and_create_face_group_payloads_match_web_app() {
+        let untag = untag_face_payload("media-key-1", "face-1");
+        assert_eq!(untag[0], json!([null, "media-key-1"]));
+        assert_eq!(untag[1], json!([[["face-1"], null, null, []]]));
+
+        let create = create_face_group_payload("media-key-1", "face-1");
+        assert_eq!(create[0], json!([null, "media-key-1"]));
+        assert_eq!(create[1], json!([[["face-1"], null, [[1]]]]));
+
+        assert_eq!(
+            set_person_name_payload("group-new", "Josie Trolson"),
+            json!([["group-new"], "Josie Trolson"])
+        );
+    }
+
+    #[test]
+    fn confirms_untag_and_parses_created_group() {
+        let mut meta = vec![Value::Null; 23];
+        meta[22] = json!([[["group-new"], ["face-1"]]]);
+        let resp = json!([
+            [["photo-1", meta]],
+            [[["group-new"]]]
+        ]);
+        assert!(confirm_face_untag(&resp, "photo-1", "face-1", Some("group-old")).is_ok());
+        assert!(confirm_face_untag(&resp, "photo-1", "face-1", Some("group-new")).is_err());
+        assert_eq!(
+            parse_created_face_group(&resp, "photo-1", "face-1").unwrap(),
+            "group-new"
+        );
+        assert_eq!(
+            parse_set_person_name_response(&json!([null, ["group-final"]]), "group-new"),
+            "group-final"
+        );
     }
 }

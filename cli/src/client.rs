@@ -1,6 +1,6 @@
 use crate::{
     auth::Session,
-    dates,
+    dates, metadata,
     protocol::{self, Photo, RateLimit, SessionExpired},
     upload,
 };
@@ -505,6 +505,82 @@ impl PhotosClient {
         Ok(())
     }
 
+    /// Current editable metadata (date, offset, description, location, dedup key) of each photo
+    /// (`fDcn4b`, batched; read-only). One unreadable photo fails only its own entry.
+    pub fn metadata_items(&mut self, ids: &[String]) -> Result<Vec<Result<metadata::MetadataItem>>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(20) {
+            for id in chunk {
+                check_id(id)?;
+            }
+            let payloads: Vec<Value> = chunk
+                .iter()
+                .map(|id| json!([id, 1, null, null, 1]))
+                .collect();
+            match self.rpc_batch("fDcn4b", &payloads) {
+                Ok(values) => out.extend(
+                    values
+                        .iter()
+                        .zip(chunk)
+                        .map(|(ext, id)| metadata::parse_metadata(ext, id)),
+                ),
+                Err(error) if error.is::<protocol::RpcRejected>() => {
+                    for (id, payload) in chunk.iter().zip(payloads) {
+                        out.push(match self.rpc("fDcn4b", payload) {
+                            Ok(ext) => metadata::parse_metadata(&ext, id),
+                            Err(e) if e.is::<protocol::RpcRejected>() => {
+                                Err(e.context("Google Photos could not read this photo"))
+                            }
+                            Err(e) => return Err(e),
+                        });
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Set or clear a photo's description/caption (`AQNOFd`; a write).
+    /// Pass `""` to clear the description. Caller confirms by re-reading `fDcn4b`.
+    pub fn set_description(&mut self, dedup_key: &str, description: &str) -> Result<()> {
+        self.rpc(
+            "AQNOFd",
+            metadata::description_payload(dedup_key, description),
+        )?;
+        Ok(())
+    }
+
+    /// Set geographic coordinates on one or more photos (`EtUHOe`; a write).
+    /// Caller confirms by re-reading `fDcn4b`.
+    pub fn set_location(&mut self, dedup_keys: &[&str], geo: &metadata::GeoPoint) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::LOCATION_WRITE_BATCH) {
+            self.rpc("EtUHOe", metadata::set_location_payload(chunk, geo))?;
+        }
+        Ok(())
+    }
+
+    /// Clear location data on one or more photos (`EtUHOe`; a write).
+    /// Caller confirms by re-reading `fDcn4b`.
+    pub fn clear_location(&mut self, dedup_keys: &[&str]) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::LOCATION_WRITE_BATCH) {
+            self.rpc("EtUHOe", metadata::clear_location_payload(chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Rotate one or more photos by 90° CW, 180°, or 90° CCW (`qbU1tc`; a write).
+    pub fn rotate_items(
+        &mut self,
+        dedup_keys: &[&str],
+        rot: metadata::Rotation,
+    ) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::ROTATE_WRITE_BATCH) {
+            self.rpc("qbU1tc", metadata::rotate_payload(chunk, rot))?;
+        }
+        Ok(())
+    }
+
     /// Library items that already hold a file with this SHA-1 (`swbisb`; read-only).
     pub fn find_by_hash(&mut self, sha1: &str) -> Result<Vec<upload::Stored>> {
         let data = self.rpc("swbisb", upload::hash_lookup_payload(sha1))?;
@@ -744,7 +820,8 @@ impl PhotosClient {
         }
     }
     /// Assign a detected face to an existing face group (web "Edit faces" > Done).
-    /// The caller must have checked the face and person; this sends one write.
+    /// The caller must have checked the face and person; this sends one write and confirms
+    /// from the response or by re-reading `fDcn4b`.
     pub fn tag_face(
         &mut self,
         photo: &protocol::PhotoFaces,
@@ -753,7 +830,93 @@ impl PhotosClient {
     ) -> Result<()> {
         let payload = protocol::tag_face_payload(&photo.media_key, face_id, person_id);
         let data = self.rpc("k9FTge", payload)?;
-        protocol::confirm_face_tag(&data, &photo.id, face_id, person_id)
+        if protocol::confirm_face_tag(&data, &photo.id, face_id, person_id).is_ok() {
+            return Ok(());
+        }
+        let refreshed = self.photo_faces(&photo.id)?;
+        let linked = refreshed
+            .faces
+            .iter()
+            .find(|f| f.face_id == face_id)
+            .and_then(|f| f.person.as_ref())
+            .is_some_and(|p| p.id == person_id);
+        if !linked {
+            bail!("Google accepted the request but did not report the face as tagged; check with 'google-photos-web-cli inspect'");
+        }
+        Ok(())
+    }
+    /// Remove a detected face from its current face group (`k9FTge` assignment field 4)
+    /// and confirm by re-reading `fDcn4b`.
+    pub fn untag_face(
+        &mut self,
+        photo: &protocol::PhotoFaces,
+        face_id: &str,
+        previous_person_id: Option<&str>,
+    ) -> Result<()> {
+        let payload = protocol::untag_face_payload(&photo.media_key, face_id);
+        let data = self.rpc("k9FTge", payload)?;
+        if protocol::confirm_face_untag(&data, &photo.id, face_id, previous_person_id).is_ok() {
+            return Ok(());
+        }
+        let refreshed = self.photo_faces(&photo.id)?;
+        let face = refreshed.faces.iter().find(|f| f.face_id == face_id);
+        let still_linked = face.is_some_and(|f| match (previous_person_id, &f.person) {
+            (Some(prev), Some(now)) => now.id == prev,
+            (None, Some(_)) => true,
+            _ => false,
+        });
+        if still_linked {
+            bail!("Google accepted the untag request but still reports the face as tagged; check with 'google-photos-web-cli inspect'");
+        }
+        Ok(())
+    }
+    /// Name an existing (e.g. unnamed) face group (`fJT8fe` / `PhotosSetNameTag`).
+    pub fn set_person_name(&mut self, group_id: &str, name: &str) -> Result<String> {
+        let payload = protocol::set_person_name_payload(group_id, name);
+        let data = self.rpc("fJT8fe", payload)?;
+        Ok(protocol::parse_set_person_name_response(&data, group_id))
+    }
+    /// Create a brand-new face group from a detected face (`k9FTge` field 3) and name it (`fJT8fe`).
+    /// If the face is already assigned to an unnamed face group, names that group directly.
+    pub fn create_person_from_face(
+        &mut self,
+        photo: &protocol::PhotoFaces,
+        face_id: &str,
+        name: &str,
+    ) -> Result<protocol::Person> {
+        let existing_unnamed = photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == face_id)
+            .and_then(|f| f.person.as_ref())
+            .filter(|p| p.name.is_none())
+            .map(|p| p.id.clone());
+
+        let created_id = if let Some(id) = existing_unnamed {
+            id
+        } else {
+            let create_payload = protocol::create_face_group_payload(&photo.media_key, face_id);
+            let create_data = self.rpc("k9FTge", create_payload)?;
+            match protocol::parse_created_face_group(&create_data, &photo.id, face_id) {
+                Ok(id) => id,
+                Err(_) => {
+                    let refreshed = self.photo_faces(&photo.id)?;
+                    refreshed
+                        .faces
+                        .iter()
+                        .find(|f| f.face_id == face_id)
+                        .and_then(|f| f.person.as_ref())
+                        .map(|p| p.id.clone())
+                        .context("Google accepted the new-person request but did not attach a face group; check with 'google-photos-web-cli inspect'")?
+                }
+            }
+        };
+
+        let final_id = self.set_person_name(&created_id, name)?;
+        Ok(protocol::Person {
+            id: final_id,
+            name: Some(name.to_owned()),
+        })
     }
     pub fn search(
         &mut self,

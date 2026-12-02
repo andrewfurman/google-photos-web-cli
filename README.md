@@ -288,7 +288,39 @@ title did not change. Members of a shared album see the new title. There is no u
 rename it back to the `old_title` printed (JSON: `status`, `album_id`, `alt_id`,
 `old_title`, `title`).
 
-### Change when photos were taken
+### Edit photo metadata (date, time zone, location, description, rotation)
+
+`google-photos-web-cli edit` (alias `metadata`) edits any combination of capture date/time,
+time zone/UTC offset, GPS location, description/caption, and server-side rotation in one
+command, verified by re-reading `fDcn4b` afterwards (`set-date` remains available as a
+date-only shortcut):
+
+```bash
+google-photos-web-cli edit PHOTO_ID \
+  --date 1893-01-01T08:00:00 --tz America/Los_Angeles \
+  --lat 39.4930 --lon -117.0695 \
+  --description "Austin, Nevada panorama (1893)" \
+  --dry-run
+
+# Time-zone-only change (keeps each photo's wall-clock time):
+google-photos-web-cli edit PHOTO_ID --tz America/New_York --dry-run
+
+# Rotate 90° clockwise, 90° counter-clockwise, or 180°:
+google-photos-web-cli edit PHOTO_ID --rotate 90 --dry-run
+google-photos-web-cli edit PHOTO_ID --rotate left --dry-run   # or -90 / 270 / ccw
+
+# Clear location or description:
+google-photos-web-cli edit PHOTO_ID --clear-location --clear-description --dry-run
+```
+
+- **Date & time zone (`DaSgWe`):** `--date`, `--tz`, `--offset`, `--keep-spacing`, `--shift`. Passing `--tz` or `--offset` without `--date` updates only the time zone while keeping the wall-clock time.
+- **Location (`EtUHOe`):** `--lat LAT --lon LON` (decimal degrees; optional `--place-id` and `--scale`), or `--clear-location`.
+- **Description (`AQNOFd`):** `--description TEXT` (alias `--caption`), or `--clear-description`.
+- **Rotation (`qbU1tc`):** `--rotate <90|180|270|-90|left|right|cw|ccw>`. Applies a relative server-side rotation on top of how Google Photos currently displays the photo.
+  > **EXIF orientation note:** `download` saves the original file bytes (including any raw EXIF `Orientation` tag, such as `6`), whereas Google Photos Web and `inspect` automatically apply EXIF orientation. If a script checks orientation from downloaded bytes (for example with Pillow's `PIL.Image.open()`), apply EXIF orientation first (`PIL.ImageOps.exif_transpose(im)`) before deciding whether `--rotate` is needed — otherwise a photo that is already upright in Google Photos will appear sideways locally and get rotated sideways on the server.
+- Target photos by `PHOTO_ID...` or an entire album with `--album TITLE` / `--album-id ID`. Always supports `--dry-run` and `--json`.
+
+### Change when photos were taken (`set-date` shortcut)
 
 ```bash
 google-photos-web-cli set-date PHOTO_ID --date 2026-11-22T10:00 --dry-run
@@ -317,21 +349,23 @@ back and compared with the requested time and offset; any mismatch is `failed` a
 exit code is 1. Photos already at the new time are not written. Google stores whole
 seconds. There is no undo command: set the `old_taken_at` value printed for each photo.
 
-### Tag a face with an existing person
+### Photo tagging commands
 
-`google-photos-web-cli tag` assigns one
-detected face to an existing face group, the same edit as Info → People → Edit
-faces → Add → person → Done on photos.google.com.
+`google-photos-web-cli tag` groups photo-tagging commands together:
 
 ```bash
-google-photos-web-cli inspect PHOTO_ID                                   # faces: [index] box  person|untagged
-google-photos-web-cli tag PHOTO_ID --face 0 --person "Emma Example" --dry-run
-google-photos-web-cli tag PHOTO_ID --face 0 --person "Emma Example"
-google-photos-web-cli tag PHOTO_ID --face-id FACE_ID --person-id GROUP_ID --json
+google-photos-web-cli tag list PHOTO_ID                                        # detected faces, indices & current tags
+google-photos-web-cli tag people --name Emma                                   # named face groups and IDs
+google-photos-web-cli tag face PHOTO_ID --face 0 --person "Emma Example" --dry-run
+google-photos-web-cli tag face PHOTO_ID --face 0 --person "Emma Example"       # alias: tag add
+google-photos-web-cli tag untag PHOTO_ID --person "Wrong Person" --dry-run     # alias: tag remove
+google-photos-web-cli tag replace PHOTO_ID --from "Wrong Person" --to "Right Person"  # alias: tag retag
+google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "New Person"  # alias: tag create
 ```
 
+- `tag face` (alias `tag add`) assigns one detected face to an existing face group, the same edit as Info → People → Edit faces → Add → person → Done on photos.google.com.
 - `--person` must match exactly one named face group (same rules as `search --person`);
-  ambiguous or unknown names fail. `--person-id` must be a group ID from `google-photos-web-cli people`.
+  ambiguous or unknown names fail. `--person-id` must be a group ID from `tag people` (or `people`).
 - A face that is already tagged is refused unless `--force`; one already tagged with
   the same person is left alone. New people cannot be created or named here.
 - `--dry-run` prints the exact request (`k9FTge` payload) and sends nothing.

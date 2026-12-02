@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use google_photos_web_cli::{
     auth::{self, Session},
     client::{self, PhotosClient, SearchOptions, SearchSort},
-    dates, keepalive,
+    dates, keepalive, metadata,
     protocol::SessionExpired,
 };
 use std::path::PathBuf;
@@ -36,34 +36,42 @@ COMMANDS:
     people                  List face groups (people) and their IDs
     inspect PHOTO_ID        Show a photo's metadata and detected faces
     download PHOTO_ID       Save the full-size original
-  Change (writes to your library)
+  Edit metadata (writes to your library)
+    edit PHOTO_ID...        Edit date/time, time zone, location, and description (alias: metadata)
+    set-date PHOTO_ID...    Shortcut for date/time edits only (or a whole --album)
+  Photo tagging (writes to your library)
+    tag face PHOTO_ID       Tag a detected face with an existing person (alias: tag add)
+    tag untag PHOTO_ID      Remove a face tag from a photo (alias: tag remove)
+    tag replace PHOTO_ID    Replace an incorrectly tagged person with the right person (alias: tag retag)
+    tag create-person ID    Create a new named person from a detected face (alias: tag create)
+    tag rename-person       Rename an existing person/face group (alias: tag rename)
+    tag list PHOTO_ID       List detected faces and current person tags on a photo
+    tag people              List named face groups (people) and their IDs
+  Library & albums (writes to your library)
     upload FILE...          Upload photos/videos from this computer
     album-create NAME       Create an album (or reuse the one with that name)
     album-add PHOTO_ID...   Add photos to an existing album
     album-rename NEW_TITLE  Rename an album (--album TITLE or --album-id ID)
-    tag PHOTO_ID            Tag a detected face with an existing person
-    set-date PHOTO_ID...    Change when photos were taken (or a whole --album)
 
 EXAMPLES:
   google-photos-web-cli search "birthday cake"
-  google-photos-web-cli search "Paris October 2026" --limit 50
-  google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31
-  google-photos-web-cli search beach --all --json > results.json
+  google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31 --all --json
   google-photos-web-cli albums --json
   google-photos-web-cli album-add AF1QipExamplePhotoId --album "Artwork" --dry-run
   google-photos-web-cli upload IMG_0001.jpg clip.mp4 --album "Trip" --create-album
   google-photos-web-cli album-create "Trip 2026" --json
   google-photos-web-cli album-rename --album "Trip" "Trip 2026" --dry-run
-  google-photos-web-cli people --name Jane
   google-photos-web-cli inspect AF1QipExamplePhotoId --json
   google-photos-web-cli download AF1QipExamplePhotoId --dir ./photos
-  google-photos-web-cli tag AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+  google-photos-web-cli edit PHOTO_ID --date 1893-01-01 --tz America/Los_Angeles --lat 39.4930 --lon -117.0695 --description "Austin, NV" --dry-run
   google-photos-web-cli set-date --album "Trip" --date 2026-11-22T10:00 --keep-spacing --dry-run
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+  google-photos-web-cli tag replace AF1QipExamplePhotoId --from "Wrong Name" --to "Jane Doe" --dry-run
 
-MORE HELP:  google-photos-web-cli <command> --help   (or: help <command>, e.g. help search)
+MORE HELP:  google-photos-web-cli <command> --help   (or: help <command>, e.g. help edit)
 OUTPUT:     readable text by default; --json on search, people, inspect, download,
-            albums, album-add/-create/-rename, upload, tag, set-date, auth status.
-SAFETY:     Add --dry-run to preview upload, album-create/-add/-rename, tag, set-date.
+            albums, album-add/-create/-rename, upload, edit, set-date, tag, auth status.
+SAFETY:     Add --dry-run to preview upload, album-create/-add/-rename, edit, set-date, tag face.
             Album additions require --yes. Uploads skip files already in the library.
             Downloads never overwrite files. 'auth export' prints credentials:
             treat the result like a password. Sessions can expire or be revoked by
@@ -236,29 +244,61 @@ and checks for duplicates and the album, but uploads and creates nothing."#)]
         after_help = "Examples:\n  google-photos-web-cli download AF1QipExamplePhotoId\n  google-photos-web-cli download AF1QipExamplePhotoId --dir ./photos\n  google-photos-web-cli download AF1QipExamplePhotoId --output ./vacation.jpg --json\n\n--output and --dir cannot be combined. Read-only for your library.\n\nPrefers Google's original download URL; otherwise uses its full-size URL.\nJSON reports 'original' or 'full-size', byte count, SHA-256, and saved path.\nNever downloads a thumbnail or overwrites an existing file.\nGoogle's stored version may differ from the file originally uploaded if\nStorage Saver was used. Live Photo motion components are not exported separately."
     )]
     Download(DownloadArgs),
-    /// Tag a detected face in a photo with an existing named person (writes to your library)
+    /// Edit photo metadata: date/time, time zone, location, and description (writes to your library)
     #[command(
+        alias = "metadata",
         after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
-  google-photos-web-cli inspect AF1QipExamplePhotoId       # 1. list faces: index, box, tagged person
-  google-photos-web-cli tag AF1QipExamplePhotoId --face 1 --person "Jane Doe" --dry-run   # 2. preview
-  google-photos-web-cli tag AF1QipExamplePhotoId --face 1 --person "Jane Doe"             # 3. apply
-  google-photos-web-cli tag AF1QipExamplePhotoId --face-id FACE_ID --person-id GROUP_ID --json
+  google-photos-web-cli edit PHOTO_ID --date 1893-01-01 --tz America/Los_Angeles --dry-run
+  google-photos-web-cli edit PHOTO_ID --tz America/New_York --dry-run
+  google-photos-web-cli edit PHOTO_ID --lat 39.4930 --lon -117.0695 --description "Austin, NV (1893)" --dry-run
+  google-photos-web-cli edit PHOTO_ID_1 PHOTO_ID_2 --lat 39.4930 --lon -117.0695 --date 1893-01-01 --offset -08:00
+  google-photos-web-cli edit --album "Trip 2026" --shift +1h --dry-run
+  google-photos-web-cli edit PHOTO_ID --clear-location --clear-description --dry-run
 
-You must give one of --face/--face-id AND one of --person/--person-id.
+Choose photos (PHOTO_ID... from 'search'/'upload', or every item of one album
+with --album/--album-id) and at least one metadata change:
 
-Assigns one detected face to an existing face group, like Info > People >
-Edit faces > Add > (person) > Done on photos.google.com. --face is the index
-shown by 'google-photos-web-cli inspect' (faces sorted left to right); --face-id is the
-stable face_id from 'inspect --json'.
+  Date & time zone (DaSgWe):
+    --date YYYY-MM-DD[THH:MM[:SS]][Z|±HH:MM]   Set wall-clock time (date alone = 00:00)
+    --tz ZONE / --offset OFFSET                Set time zone (with --date, or alone to keep wall-clock time)
+    --keep-spacing                             With --date, shift earliest photo to --date and preserve spacing
+    --shift AMOUNT                             Move each photo's own clock (+1y, -2h30m, etc.)
 
---person must match exactly one named face group (full or unique partial name,
-same rules as 'search --person'); --person-id must be an ID from 'google-photos-web-cli people'.
-A face that is already tagged is refused unless --force; a face already tagged
-with the same person is left unchanged. New people cannot be created here.
---dry-run prints the exact request without sending it. Nothing is retried
-automatically, and the change is confirmed from Google's response."#
+  Location (EtUHOe):
+    --lat LAT --lon LON                        Set GPS coordinates (decimal degrees; optional --place-id, --scale)
+    --clear-location                           Remove location data
+
+  Description / caption (AQNOFd):
+    --description TEXT (alias: --caption)      Set description text
+    --clear-description                        Remove description text
+
+Every write is re-read via fDcn4b afterwards and verified. Use --dry-run to preview."#
     )]
-    Tag(TagArgs),
+    Edit(EditArgs),
+    /// Photo tagging commands: list, tag, untag, replace, create, and rename people (writes to your library)
+    #[command(
+        after_help = r#"Examples:
+  google-photos-web-cli tag list AF1QipExamplePhotoId
+  google-photos-web-cli tag people --name Jane
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face 0 --person "Jane Doe" --dry-run
+  google-photos-web-cli tag untag AF1QipExamplePhotoId --person "Wrong Person" --dry-run
+  google-photos-web-cli tag replace AF1QipExamplePhotoId --from "Wrong Person" --to "Right Person" --dry-run
+  google-photos-web-cli tag create-person AF1QipExamplePhotoId --face 0 --name "New Person" --dry-run
+  google-photos-web-cli tag rename-person --person "Jane" --name "Jane Doe" --dry-run
+
+Subcommands:
+  face (alias: add)              Assign a detected face to an existing named person
+  untag (alias: remove)          Remove a face tag from a photo
+  replace (alias: retag)         Replace an incorrectly tagged person with the right person
+  create-person (alias: create)  Create a brand-new named person from a detected face
+  rename-person (alias: rename)  Rename an existing person/face group (or name an unnamed one)
+  list                           Show detected faces, indices, boxes, and current tags
+  people                         List Google's named face groups and their IDs"#
+    )]
+    Tag {
+        #[command(subcommand)]
+        command: TagCommand,
+    },
     /// Change when photos were taken, like Info > Edit date & time (writes to your library)
     #[command(
         after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
@@ -918,6 +958,1009 @@ fn run_album_add(mut args: AlbumAddArgs) -> Result<()> {
             args.photo_ids.len()
         );
     }
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum TagCommand {
+    /// Tag a detected face in a photo with an existing named person (writes to your library)
+    #[command(
+        alias = "add",
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag list AF1QipExamplePhotoId                                      # 1. list faces
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face 1 --person "Jane Doe" --dry-run   # 2. preview
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face 1 --person "Jane Doe"             # 3. apply
+  google-photos-web-cli tag face AF1QipExamplePhotoId --face-id FACE_ID --person-id GROUP_ID --json
+
+You must give one of --face/--face-id AND one of --person/--person-id.
+
+Assigns one detected face to an existing face group, like Info > People >
+Edit faces > Add > (person) > Done on photos.google.com. --face is the index
+shown by 'tag list' or 'inspect' (faces sorted left to right); --face-id is the
+stable face_id from '--json'.
+
+--person must match exactly one named face group (full or unique partial name);
+--person-id must be an ID from 'tag people' (or 'people').
+A face that is already tagged is refused unless --force; a face already tagged
+with the same person is left unchanged. New people cannot be created here."#
+    )]
+    Face(TagArgs),
+    /// Remove a face tag from a photo (writes to your library)
+    #[command(
+        alias = "remove",
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag untag PHOTO_ID --person "Wrong Person" --dry-run
+  google-photos-web-cli tag untag PHOTO_ID --face 0 --dry-run
+  google-photos-web-cli tag untag PHOTO_ID --face-id FACE_ID --json
+
+Select the face by --face N, --face-id ID, --person NAME, or --person-id ID.
+Sends k9FTge (assignment field 4) to detach the face from its current face group
+and confirms the face is no longer linked to that person."#
+    )]
+    Untag(UntagArgs),
+    /// Replace an incorrectly tagged person with the right person in one command (writes to your library)
+    #[command(
+        alias = "retag",
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag replace PHOTO_ID --from "Ruth Lorella Trolson" --to "Regina Trolson" --dry-run
+  google-photos-web-cli tag replace PHOTO_ID --from "Ruth Lorella Trolson" --to "Regina Trolson"
+  google-photos-web-cli tag replace PHOTO_ID --from-id WRONG_ID --to-id RIGHT_ID --json
+
+Finds the face on PHOTO_ID currently tagged as --from/--from-id and reassigns it
+to --to/--to-id in a single k9FTge request, confirmed from Google's response."#
+    )]
+    Replace(ReplaceTagArgs),
+    /// Create a brand-new named person from a detected face on a photo (writes to your library)
+    #[command(
+        aliases = ["create", "new-person"],
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "Josie Trolson" --dry-run
+  google-photos-web-cli tag create-person PHOTO_ID --face 0 --name "Josie Trolson" --force
+  google-photos-web-cli tag create PHOTO_ID --face-id FACE_ID --name "Josie Trolson" --json
+
+Creates a new face group from the selected face (k9FTge field 3) and names it
+(fJT8fe). Refuses if a named person with that exact name already exists (use
+'tag face' or 'tag replace' instead) or if the face is already tagged unless --force."#
+    )]
+    CreatePerson(CreatePersonArgs),
+    /// Rename an existing person/face group, or name an unnamed one (writes to your library)
+    #[command(
+        aliases = ["rename", "name"],
+        after_help = r#"Examples (WRITES to your library unless --dry-run; this CLI has no undo):
+  google-photos-web-cli tag rename-person --person "Helene" --name "Helene Trolson Craig" --dry-run
+  google-photos-web-cli tag rename --person "Helene" --to "Helene Trolson Craig"
+  google-photos-web-cli tag rename-person --person-id AF1QipExampleGroupId --name "Full Name" --json
+
+Resolves the target face group by --person/--from or --person-id/--from-id and sends
+fJT8fe (PhotosSetNameTag) to update its display name across Google Photos. Refuses if
+a different person already has that exact name unless --force is passed."#
+    )]
+    RenamePerson(RenamePersonArgs),
+    /// List detected faces, indices, boxes, and current person tags on a photo (read-only)
+    #[command(
+        after_help = "Examples:\n  google-photos-web-cli tag list AF1QipExamplePhotoId\n  google-photos-web-cli tag list AF1QipExamplePhotoId --json\n\nFaces are indexed left to right (0, 1, 2, …) for use with 'tag face --face N'."
+    )]
+    List {
+        /// Photo/media ID from 'search'
+        id: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Google's returned face groups and their IDs (same as top-level 'people')
+    #[command(
+        after_help = "Examples:\n  google-photos-web-cli tag people\n  google-photos-web-cli tag people --name Jane\n  google-photos-web-cli tag people --include-unnamed --json"
+    )]
+    People {
+        /// Filter names by case-insensitive substring
+        #[arg(long)]
+        name: Option<String>,
+        /// Include unnamed face groups
+        #[arg(long)]
+        include_unnamed: bool,
+        /// Print machine-readable JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("edit_action").required(true).multiple(true).args(["date", "shift", "tz", "offset", "lat", "clear_location", "description", "clear_description", "rotate"]))]
+struct EditArgs {
+    /// Photo IDs from 'search' or 'upload' (or use --album/--album-id)
+    #[arg(value_name = "PHOTO_ID", required_unless_present_any = ["album", "album_id"], conflicts_with_all = ["album", "album_id"])]
+    photo_ids: Vec<String>,
+    /// Edit every item in the album with this exact, case-sensitive title
+    #[arg(long, conflicts_with = "album_id")]
+    album: Option<String>,
+    /// Edit every item in this album ID from 'albums'
+    #[arg(long)]
+    album_id: Option<String>,
+    /// New capture time: YYYY-MM-DD[THH:MM[:SS]], optionally ending in Z or an offset like -05:00
+    #[arg(long, value_name = "DATETIME", help_heading = "Date & time zone")]
+    date: Option<String>,
+    /// IANA time zone (e.g. America/Los_Angeles). With --date, or alone to keep wall-clock time
+    #[arg(long, value_name = "ZONE", conflicts_with = "offset", help_heading = "Date & time zone")]
+    tz: Option<String>,
+    /// Fixed UTC offset (e.g. -08:00 or +0530). With --date, or alone to keep wall-clock time
+    #[arg(long, value_name = "OFFSET", allow_hyphen_values = true, help_heading = "Date & time zone")]
+    offset: Option<String>,
+    /// Move the earliest photo to --date and the others by the same amount
+    #[arg(long, requires = "date", help_heading = "Date & time zone")]
+    keep_spacing: bool,
+    /// Move each photo's time by this much instead: +1y, -1y2mo, +3d, -2h30m
+    #[arg(long, value_name = "AMOUNT", allow_hyphen_values = true, conflicts_with_all = ["date", "tz", "offset", "keep_spacing"], help_heading = "Date & time zone")]
+    shift: Option<String>,
+    /// Latitude in decimal degrees (-90 to 90); requires --lon
+    #[arg(long, allow_hyphen_values = true, requires = "lon", conflicts_with = "clear_location", help_heading = "Location")]
+    lat: Option<f64>,
+    /// Longitude in decimal degrees (-180 to 180); requires --lat
+    #[arg(long, allow_hyphen_values = true, requires = "lat", conflicts_with = "clear_location", help_heading = "Location")]
+    lon: Option<f64>,
+    /// Optional Google Maps Place ID to attach alongside --lat/--lon
+    #[arg(long, requires = "lat", conflicts_with = "clear_location", help_heading = "Location")]
+    place_id: Option<String>,
+    /// Optional map zoom scale integer for --lat/--lon (default: 1)
+    #[arg(long, requires = "lat", conflicts_with = "clear_location", default_value_t = 1, help_heading = "Location")]
+    scale: i32,
+    /// Remove location data from the photo(s)
+    #[arg(long, help_heading = "Location")]
+    clear_location: bool,
+    /// Set the photo's description / caption text
+    #[arg(long, alias = "caption", conflicts_with = "clear_description", help_heading = "Description")]
+    description: Option<String>,
+    /// Remove the photo's description / caption text
+    #[arg(long, help_heading = "Description")]
+    clear_description: bool,
+    /// Rotate photo(s): 90/right/cw, 180, or 270/-90/left/ccw
+    #[arg(long, value_name = "DEGREES", allow_hyphen_values = true, help_heading = "Orientation")]
+    rotate: Option<String>,
+    /// Preview old and new values without writing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(serde::Serialize)]
+struct EditReport {
+    id: String,
+    filename: Option<String>,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_taken_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_taken_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_location: Option<Option<metadata::LocationSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_location: Option<Option<metadata::LocationSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotated: Option<String>,
+    error: Option<String>,
+}
+
+fn edit_date_plan(args: &EditArgs) -> Result<Option<(dates::Plan, dates::Zone)>> {
+    if let Some(shift) = &args.shift {
+        return Ok(Some((
+            dates::Plan::Shift(dates::parse_shift(shift)?),
+            dates::Zone::Keep,
+        )));
+    }
+    if let Some(date_str) = &args.date {
+        let (local, written) = dates::parse_date(date_str)?;
+        let zone = match (written, &args.offset, &args.tz) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                bail!("--date already has an offset; drop --offset/--tz or the offset in --date")
+            }
+            (Some(offset), _, _) => dates::Zone::Fixed(offset),
+            (None, Some(offset), _) => dates::Zone::Fixed(dates::parse_offset(offset)?),
+            (None, None, Some(tz)) => dates::Zone::Named(dates::parse_zone(tz)?),
+            (None, None, None) => dates::Zone::Keep,
+        };
+        let plan = if args.keep_spacing {
+            dates::Plan::KeepSpacing(local)
+        } else {
+            dates::Plan::Set(local)
+        };
+        return Ok(Some((plan, zone)));
+    }
+    if let Some(offset) = &args.offset {
+        return Ok(Some((
+            dates::Plan::SetZone,
+            dates::Zone::Fixed(dates::parse_offset(offset)?),
+        )));
+    }
+    if let Some(tz) = &args.tz {
+        return Ok(Some((
+            dates::Plan::SetZone,
+            dates::Zone::Named(dates::parse_zone(tz)?),
+        )));
+    }
+    Ok(None)
+}
+
+fn edit_location_plan(args: &EditArgs) -> Result<Option<metadata::LocationEdit>> {
+    if args.clear_location {
+        return Ok(Some(metadata::LocationEdit::Clear));
+    }
+    match (args.lat, args.lon) {
+        (Some(lat), Some(lon)) => Ok(Some(metadata::LocationEdit::Set(metadata::GeoPoint::new(
+            lat,
+            lon,
+            args.scale,
+            args.place_id.clone(),
+        )?))),
+        (None, None) => Ok(None),
+        _ => bail!("Provide both --lat and --lon to set a location"),
+    }
+}
+
+fn edit_description_plan(args: &EditArgs) -> Option<metadata::DescriptionEdit> {
+    if args.clear_description {
+        Some(metadata::DescriptionEdit::Clear)
+    } else {
+        args.description
+            .as_ref()
+            .map(|d| metadata::DescriptionEdit::Set(d.clone()))
+    }
+}
+
+fn run_edit(mut args: EditArgs) -> Result<()> {
+    for id in &args.photo_ids {
+        client::check_id(id)?;
+    }
+    if let Some(id) = &args.album_id {
+        client::check_id(id).context("Invalid album ID")?;
+    }
+    if args.album.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        bail!("Album title cannot be empty");
+    }
+    let date_spec = edit_date_plan(&args)?;
+    let loc_spec = edit_location_plan(&args)?;
+    let desc_spec = edit_description_plan(&args);
+    let rot_spec = args
+        .rotate
+        .as_deref()
+        .map(metadata::Rotation::parse)
+        .transpose()?;
+    let mut seen = std::collections::HashSet::new();
+    args.photo_ids.retain(|id| seen.insert(id.clone()));
+
+    let reports = with_saved(|client| {
+        let ids = match (&args.album_id, &args.album) {
+            (Some(id), _) => client.album_item_ids(id)?,
+            (None, Some(title)) => {
+                let id = client.find_album(title)?.with_context(|| {
+                    format!("No album titled {title:?} in the album picker. Run 'albums'")
+                })?;
+                client.album_item_ids(&id)?
+            }
+            (None, None) => args.photo_ids.clone(),
+        };
+        if ids.is_empty() {
+            bail!("The album is empty; nothing to change");
+        }
+        let mut reports = Vec::new();
+        let mut items = Vec::new();
+        for (id, read) in ids.iter().zip(client.metadata_items(&ids)?) {
+            match read {
+                Ok(item) => items.push(item),
+                Err(e) => reports.push(EditReport {
+                    id: id.clone(),
+                    filename: None,
+                    status: "failed",
+                    old_taken_at: None,
+                    new_taken_at: None,
+                    old_location: None,
+                    new_location: None,
+                    old_description: None,
+                    new_description: None,
+                    rotated: None,
+                    error: Some(format!("{e:#}")),
+                }),
+            }
+        }
+        let mut keys = std::collections::HashSet::new();
+        items.retain(|item| keys.insert(item.dedup_key.clone()));
+
+        let date_targets: Option<Vec<dates::Target>> = match &date_spec {
+            Some((plan, zone)) => Some(metadata::plan_dates(&items, plan, *zone)?),
+            None => None,
+        };
+
+        let mut dated_owned: Vec<dates::DatedItem> = Vec::new();
+        let mut date_write_indices: Vec<usize> = Vec::new();
+        if let Some(targets) = &date_targets {
+            for (idx, (item, target)) in items.iter().zip(targets.iter()).enumerate() {
+                let d = item.as_dated()?;
+                if !target.matches(&d) {
+                    dated_owned.push(d);
+                    date_write_indices.push(idx);
+                }
+            }
+        }
+
+        let loc_write_indices: Vec<usize> = match &loc_spec {
+            Some(edit) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !edit.matches(item))
+                .map(|(idx, _)| idx)
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let desc_write_indices: Vec<usize> = match &desc_spec {
+            Some(edit) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !edit.matches(item))
+                .map(|(idx, _)| idx)
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        touched.extend(&date_write_indices);
+        touched.extend(&loc_write_indices);
+        touched.extend(&desc_write_indices);
+        if rot_spec.is_some() {
+            touched.extend(0..items.len());
+        }
+
+        let mut after: std::collections::HashMap<String, Result<metadata::MetadataItem>> =
+            std::collections::HashMap::new();
+        if !args.dry_run && !touched.is_empty() {
+            if let Some(rot) = rot_spec {
+                let dkeys: Vec<&str> = items.iter().map(|i| i.dedup_key.as_str()).collect();
+                client.rotate_items(&dkeys, rot)?;
+            }
+            if let Some(targets) = &date_targets {
+                if !dated_owned.is_empty() {
+                    let changes: Vec<(&dates::DatedItem, dates::Target)> = dated_owned
+                        .iter()
+                        .zip(date_write_indices.iter().map(|&i| targets[i]))
+                        .collect();
+                    client.set_dates(&changes)?;
+                }
+            }
+            if let Some(edit) = &loc_spec {
+                if !loc_write_indices.is_empty() {
+                    let dkeys: Vec<&str> = loc_write_indices
+                        .iter()
+                        .map(|&i| items[i].dedup_key.as_str())
+                        .collect();
+                    match edit {
+                        metadata::LocationEdit::Set(geo) => client.set_location(&dkeys, geo)?,
+                        metadata::LocationEdit::Clear => client.clear_location(&dkeys)?,
+                    }
+                }
+            }
+            if let Some(edit) = &desc_spec {
+                let text = edit.target_text();
+                for &idx in &desc_write_indices {
+                    client.set_description(&items[idx].dedup_key, text)?;
+                }
+            }
+            let changed_ids: Vec<String> = items
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| touched.contains(idx))
+                .map(|(_, item)| item.id.clone())
+                .collect();
+            for (id, read) in changed_ids.iter().zip(client.metadata_items(&changed_ids)?) {
+                after.insert(id.clone(), read);
+            }
+        }
+
+        for (idx, item) in items.iter().enumerate() {
+            let needs_write = touched.contains(&idx);
+            let target_date = date_targets.as_ref().map(|ts| ts[idx]);
+            let planned_loc = loc_spec.as_ref().map(|edit| match edit {
+                metadata::LocationEdit::Set(geo) => Some(metadata::LocationSummary {
+                    latitude: Some(geo.lat),
+                    longitude: Some(geo.lon),
+                    labels: Vec::new(),
+                }),
+                metadata::LocationEdit::Clear => None,
+            });
+            let planned_desc = desc_spec.as_ref().map(|edit| match edit {
+                metadata::DescriptionEdit::Set(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+
+            let (status, error, final_loc, final_desc) = if !needs_write {
+                ("unchanged", None, planned_loc, planned_desc)
+            } else if args.dry_run {
+                ("would_change", None, planned_loc, planned_desc)
+            } else {
+                match after.get(&item.id) {
+                    Some(Ok(now)) => {
+                        let mut errs = Vec::new();
+                        if let Some(t) = target_date {
+                            match now.as_dated() {
+                                Ok(d) if t.matches(&d) => {}
+                                Ok(d) => errs.push(format!("date is still {}", d.taken_at())),
+                                Err(e) => errs.push(format!("date unreadable: {e:#}")),
+                            }
+                        }
+                        if let Some(edit) = &loc_spec {
+                            if !edit.matches(now) {
+                                errs.push(format!("location is still {:?}", now.location_summary()));
+                            }
+                        }
+                        if let Some(edit) = &desc_spec {
+                            if !edit.matches(now) {
+                                errs.push(format!("description is still {:?}", now.description));
+                            }
+                        }
+                        let loc_out = loc_spec.as_ref().map(|_| now.location_summary());
+                        let desc_out = desc_spec.as_ref().map(|_| now.description.clone());
+                        if errs.is_empty() {
+                            ("changed", None, loc_out, desc_out)
+                        } else {
+                            ("failed", Some(errs.join("; ")), loc_out, desc_out)
+                        }
+                    }
+                    Some(Err(e)) => (
+                        "failed",
+                        Some(format!("could not re-read: {e:#}")),
+                        planned_loc,
+                        planned_desc,
+                    ),
+                    None => (
+                        "failed",
+                        Some("not re-read".to_owned()),
+                        planned_loc,
+                        planned_desc,
+                    ),
+                }
+            };
+
+            reports.push(EditReport {
+                id: item.id.clone(),
+                filename: item.filename.clone(),
+                status,
+                old_taken_at: target_date.and_then(|_| item.taken_at()),
+                new_taken_at: target_date.map(|t| t.taken_at()),
+                old_location: loc_spec.as_ref().map(|_| item.location_summary()),
+                new_location: final_loc,
+                old_description: desc_spec.as_ref().map(|_| item.description.clone()),
+                new_description: final_desc,
+                rotated: rot_spec.map(|r| r.label().to_owned()),
+                error,
+            });
+        }
+        Ok(reports)
+    })?;
+
+    let failed = reports.iter().filter(|r| r.status == "failed").count();
+    if args.json {
+        print_json(&serde_json::json!({
+            "status": if args.dry_run { "dry_run" } else if failed > 0 { "partial" } else { "done" },
+            "items": reports,
+        }))?;
+    } else {
+        for r in &reports {
+            let mut parts = Vec::new();
+            if let (Some(old), Some(new)) = (&r.old_taken_at, &r.new_taken_at) {
+                parts.push(format!("date: {old} -> {new}"));
+            }
+            if let (Some(old), Some(new)) = (&r.old_location, &r.new_location) {
+                let fmt_loc = |l: &Option<metadata::LocationSummary>| match l {
+                    Some(s) => match (s.latitude, s.longitude) {
+                        (Some(lat), Some(lon)) => format!("{lat:.5},{lon:.5}"),
+                        _ => s.labels.join(", "),
+                    },
+                    None => "(none)".to_owned(),
+                };
+                parts.push(format!("loc: {} -> {}", fmt_loc(old), fmt_loc(new)));
+            }
+            if let (Some(old), Some(new)) = (&r.old_description, &r.new_description) {
+                parts.push(format!(
+                    "desc: {:?} -> {:?}",
+                    old.as_deref().unwrap_or(""),
+                    new.as_deref().unwrap_or("")
+                ));
+            }
+            if let Some(rot) = &r.rotated {
+                parts.push(format!("rotate: {rot}"));
+            }
+            println!(
+                "{:<12} {}  {}  {}{}",
+                r.status,
+                r.id,
+                r.filename.as_deref().unwrap_or("-"),
+                parts.join(" | "),
+                r.error
+                    .as_deref()
+                    .map(|e| format!("  ({e})"))
+                    .unwrap_or_default()
+            );
+        }
+        if args.dry_run {
+            println!("Dry run: nothing was changed.");
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} photo(s) failed", reports.len());
+    }
+    Ok(())
+}
+
+fn run_tag_list(client: &mut PhotosClient, id: &str, json: bool) -> Result<()> {
+    let photo = client.photo_faces(id)?;
+    if json {
+        return print_json(&serde_json::json!({
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "faces": photo.faces,
+        }));
+    }
+    println!(
+        "Photo: {} ({})",
+        photo.id,
+        photo.filename.as_deref().unwrap_or("filename unavailable")
+    );
+    if photo.faces.is_empty() {
+        println!("No detected faces.");
+        return Ok(());
+    }
+    for face in &photo.faces {
+        let who = match &face.person {
+            Some(p) => format!(
+                "{} ({})",
+                p.name.as_deref().unwrap_or("unnamed"),
+                p.id
+            ),
+            None => "untagged".to_owned(),
+        };
+        println!(
+            "  face {}  id={}  box=[{:.3},{:.3},{:.3},{:.3}]  {}",
+            face.index,
+            face.face_id,
+            face.bbox.left,
+            face.bbox.top,
+            face.bbox.right,
+            face.bbox.bottom,
+            who
+        );
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("untag_target").required(true).args(["face", "face_id", "person", "person_id"]))]
+struct UntagArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Face index from 'tag list' or 'inspect' (0 = leftmost face)
+    #[arg(long)]
+    face: Option<usize>,
+    /// Exact face_id from 'tag list --json' or 'inspect --json'
+    #[arg(long)]
+    face_id: Option<String>,
+    /// Name of the person currently tagged on this photo to untag
+    #[arg(long)]
+    person: Option<String>,
+    /// Exact face-group ID currently tagged on this photo to untag
+    #[arg(long)]
+    person_id: Option<String>,
+    /// Preview the untag request without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("replace_from").required(true).args(["from", "from_id"]))]
+#[command(group = clap::ArgGroup::new("replace_to").required(true).args(["to", "to_id"]))]
+struct ReplaceTagArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Person currently (incorrectly) tagged on the photo
+    #[arg(long, value_name = "PERSON")]
+    from: Option<String>,
+    /// Face-group ID currently (incorrectly) tagged on the photo
+    #[arg(long, value_name = "GROUP_ID")]
+    from_id: Option<String>,
+    /// Existing person who should be tagged instead
+    #[arg(long, value_name = "PERSON")]
+    to: Option<String>,
+    /// Exact face-group ID who should be tagged instead
+    #[arg(long, value_name = "GROUP_ID")]
+    to_id: Option<String>,
+    /// Preview the replacement without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("create_face").required(true).args(["face", "face_id"]))]
+struct CreatePersonArgs {
+    /// Photo/media ID from 'search'
+    id: String,
+    /// Face index from 'tag list' or 'inspect' (0 = leftmost face)
+    #[arg(long)]
+    face: Option<usize>,
+    /// Exact face_id from 'tag list --json' or 'inspect --json'
+    #[arg(long)]
+    face_id: Option<String>,
+    /// Full name for the new person/face group
+    #[arg(long)]
+    name: String,
+    /// Allow creating a new person even if this face is currently tagged as someone else
+    #[arg(long)]
+    force: bool,
+    /// Preview the create + name requests without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("rename_target").required(true).args(["person", "person_id"]))]
+struct RenamePersonArgs {
+    /// Current name of the person to rename (must match one person)
+    #[arg(long, alias = "from", value_name = "PERSON")]
+    person: Option<String>,
+    /// Exact face-group ID to rename (works for unnamed groups too)
+    #[arg(long, alias = "from-id", value_name = "GROUP_ID")]
+    person_id: Option<String>,
+    /// New full name for this person/face group
+    #[arg(long, alias = "to", value_name = "NEW_NAME")]
+    name: String,
+    /// Allow renaming even if another person already has this name
+    #[arg(long)]
+    force: bool,
+    /// Preview the rename request without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_tag_untag(client: &mut PhotosClient, args: &UntagArgs) -> Result<()> {
+    let photo = client.photo_faces(&args.id)?;
+    let face = match (&args.face, &args.face_id, &args.person, &args.person_id) {
+        (Some(n), _, _, _) => photo.faces.get(*n).with_context(|| {
+            format!(
+                "Photo has {} detected face(s); --face must be below that. Run 'google-photos-web-cli tag list {}'",
+                photo.faces.len(),
+                args.id
+            )
+        })?,
+        (_, Some(fid), _, _) => photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == *fid)
+            .with_context(|| {
+                format!(
+                    "No detected face {fid:?} in this photo. Run 'google-photos-web-cli tag list {} --json'",
+                    args.id
+                )
+            })?,
+        (_, _, name, id) => {
+            let target = client.resolve_person(name.as_deref(), id.as_deref())?;
+            let matches: Vec<&google_photos_web_cli::protocol::Face> = photo
+                .faces
+                .iter()
+                .filter(|f| f.person.as_ref().is_some_and(|p| p.id == target.id))
+                .collect();
+            match matches.as_slice() {
+                [only] => *only,
+                [] => bail!(
+                    "No face in {} is currently tagged as {} ({}). Run 'google-photos-web-cli tag list {}'",
+                    args.id,
+                    target.name.as_deref().unwrap_or("unnamed"),
+                    target.id,
+                    args.id
+                ),
+                _ => bail!(
+                    "Multiple faces in {} are tagged as {}; use --face N or --face-id",
+                    args.id,
+                    target.name.as_deref().unwrap_or(&target.id)
+                ),
+            }
+        }
+    };
+    let prev_id = face.person.as_ref().map(|p| p.id.as_str());
+    let status = if face.person.is_none() {
+        "already_untagged"
+    } else if args.dry_run {
+        "dry_run"
+    } else {
+        client.untag_face(&photo, &face.face_id, prev_id)?;
+        "untagged"
+    };
+    let payload = google_photos_web_cli::protocol::untag_face_payload(&photo.media_key, &face.face_id);
+    if args.json {
+        let mut value = serde_json::json!({
+            "status": status,
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "previous_person": face.person,
+        });
+        if status == "dry_run" {
+            value["request"] = serde_json::json!({"rpcid": "k9FTge", "payload": payload});
+        }
+        return print_json(&value);
+    }
+    match status {
+        "already_untagged" => println!("Face {} is already untagged; nothing changed.", face.index),
+        "dry_run" => println!(
+            "Dry run: would untag face {} ({}) from {}.",
+            face.index,
+            face.face_id,
+            face.person
+                .as_ref()
+                .and_then(|p| p.name.as_deref())
+                .unwrap_or("its current person")
+        ),
+        _ => println!(
+            "Untagged face {} in {}. Check with 'google-photos-web-cli tag list {}'.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            photo.id
+        ),
+    }
+    Ok(())
+}
+
+fn run_tag_replace(client: &mut PhotosClient, args: &ReplaceTagArgs) -> Result<()> {
+    let photo = client.photo_faces(&args.id)?;
+    let wrong = client.resolve_person(args.from.as_deref(), args.from_id.as_deref())?;
+    let right = client.resolve_person(args.to.as_deref(), args.to_id.as_deref())?;
+    if wrong.id == right.id {
+        bail!("--from and --to resolve to the same person ({})", right.id);
+    }
+    let matches: Vec<&google_photos_web_cli::protocol::Face> = photo
+        .faces
+        .iter()
+        .filter(|f| f.person.as_ref().is_some_and(|p| p.id == wrong.id))
+        .collect();
+    let face = match matches.as_slice() {
+        [only] => *only,
+        [] => bail!(
+            "No face in {} is currently tagged as {} ({}). Run 'google-photos-web-cli tag list {}'",
+            args.id,
+            wrong.name.as_deref().unwrap_or("unnamed"),
+            wrong.id,
+            args.id
+        ),
+        _ => bail!(
+            "Multiple faces in {} are tagged as {}; use 'tag face --face N --force'",
+            args.id,
+            wrong.name.as_deref().unwrap_or(&wrong.id)
+        ),
+    };
+    let payload = google_photos_web_cli::protocol::tag_face_payload(
+        &photo.media_key,
+        &face.face_id,
+        &right.id,
+    );
+    let status = if args.dry_run {
+        "dry_run"
+    } else {
+        client.tag_face(&photo, &face.face_id, &right.id)?;
+        "replaced"
+    };
+    if args.json {
+        let mut value = serde_json::json!({
+            "status": status,
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "from_person": wrong,
+            "to_person": right,
+        });
+        if status == "dry_run" {
+            value["request"] = serde_json::json!({"rpcid": "k9FTge", "payload": payload});
+        }
+        return print_json(&value);
+    }
+    let wrong_lbl = wrong.name.as_deref().unwrap_or(&wrong.id);
+    let right_lbl = right.name.as_deref().unwrap_or(&right.id);
+    if args.dry_run {
+        println!(
+            "Dry run: would replace face {} in {} from {} to {}.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            wrong_lbl,
+            right_lbl
+        );
+    } else {
+        println!(
+            "Replaced face {} in {} from {} to {}.",
+            face.index,
+            photo.filename.as_deref().unwrap_or(&photo.id),
+            wrong_lbl,
+            right_lbl
+        );
+    }
+    Ok(())
+}
+
+fn run_tag_create_person(client: &mut PhotosClient, args: &CreatePersonArgs) -> Result<()> {
+    let name = args.name.trim();
+    if name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let photo = client.photo_faces(&args.id)?;
+    let face = match (&args.face, &args.face_id) {
+        (Some(n), _) => photo.faces.get(*n).with_context(|| {
+            format!(
+                "Photo has {} detected face(s); --face must be below that. Run 'google-photos-web-cli tag list {}'",
+                photo.faces.len(),
+                args.id
+            )
+        })?,
+        (None, Some(fid)) => photo
+            .faces
+            .iter()
+            .find(|f| f.face_id == *fid)
+            .with_context(|| {
+                format!(
+                    "No detected face {fid:?} in this photo. Run 'google-photos-web-cli tag list {} --json'",
+                    args.id
+                )
+            })?,
+        (None, None) => bail!("Choose --face N or --face-id ID"),
+    };
+    if let Some(current) = &face.person {
+        if current.name.is_some() && !args.force {
+            bail!(
+                "Face {} is already tagged as {}. Re-run with --force to move it to a new person {:?}",
+                face.index,
+                current.name.as_deref().unwrap_or(&current.id),
+                name
+            );
+        }
+    }
+    let existing = client
+        .people_list(false)?
+        .into_iter()
+        .find(|p| p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    if let Some(p) = existing {
+        bail!(
+            "A person named {:?} already exists ({}). Use 'tag face' or 'tag replace' instead",
+            p.name.as_deref().unwrap_or(name),
+            p.id
+        );
+    }
+    if args.dry_run {
+        let create_payload =
+            google_photos_web_cli::protocol::create_face_group_payload(&photo.media_key, &face.face_id);
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "dry_run",
+                "photo_id": photo.id,
+                "filename": photo.filename,
+                "face": face,
+                "name": name,
+                "previous_person": face.person,
+                "requests": [
+                    {"rpcid": "k9FTge", "payload": create_payload},
+                    {"rpcid": "fJT8fe", "payload": [["<new_group_id>"], name]}
+                ]
+            }));
+        }
+        println!(
+            "Dry run: would create new person {:?} from face {} ({}) in {}.",
+            name,
+            face.index,
+            face.face_id,
+            photo.filename.as_deref().unwrap_or(&photo.id)
+        );
+        return Ok(());
+    }
+    let created = client.create_person_from_face(&photo, &face.face_id, name)?;
+    if args.json {
+        return print_json(&serde_json::json!({
+            "status": "created",
+            "photo_id": photo.id,
+            "filename": photo.filename,
+            "face": face,
+            "person": created,
+            "previous_person": face.person,
+        }));
+    }
+    println!(
+        "Created person {:?} ({}) from face {} in {}.",
+        name,
+        created.id,
+        face.index,
+        photo.filename.as_deref().unwrap_or(&photo.id)
+    );
+    Ok(())
+}
+
+fn run_tag_rename_person(client: &mut PhotosClient, args: &RenamePersonArgs) -> Result<()> {
+    let new_name = args.name.trim();
+    if new_name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let person = client.resolve_person(args.person.as_deref(), args.person_id.as_deref())?;
+    let old_name = person.name.clone();
+    if old_name.as_deref() == Some(new_name) {
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "unchanged",
+                "person": person,
+                "previous_name": old_name,
+                "new_name": new_name,
+            }));
+        }
+        println!("Unchanged: {} is already named {:?}.", person.id, new_name);
+        return Ok(());
+    }
+    if !args.force {
+        let conflict = client
+            .people_list(false)?
+            .into_iter()
+            .find(|p| {
+                p.id != person.id
+                    && p.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(new_name))
+            });
+        if let Some(other) = conflict {
+            bail!(
+                "Another person named {:?} already exists ({}). Re-run with --force if you intend to use that name anyway.",
+                other.name.as_deref().unwrap_or(new_name),
+                other.id
+            );
+        }
+    }
+    let payload = google_photos_web_cli::protocol::set_person_name_payload(&person.id, new_name);
+    if args.dry_run {
+        if args.json {
+            return print_json(&serde_json::json!({
+                "status": "dry_run",
+                "person": person,
+                "previous_name": old_name,
+                "new_name": new_name,
+                "request": {"rpcid": "fJT8fe", "payload": payload},
+            }));
+        }
+        println!(
+            "Dry run: would rename {} ({}) to {:?}.",
+            old_name.as_deref().unwrap_or("unnamed"),
+            person.id,
+            new_name
+        );
+        return Ok(());
+    }
+    let confirmed_id = client.set_person_name(&person.id, new_name)?;
+    if args.json {
+        return print_json(&serde_json::json!({
+            "status": "renamed",
+            "id": confirmed_id,
+            "previous_name": old_name,
+            "new_name": new_name,
+        }));
+    }
+    println!(
+        "Renamed {} ({}) to {:?}.",
+        old_name.as_deref().unwrap_or("unnamed"),
+        confirmed_id,
+        new_name
+    );
     Ok(())
 }
 
@@ -1587,11 +2630,65 @@ fn run(cli: Cli) -> Result<()> {
         Command::AlbumCreate(args) => run_album_create(args)?,
         Command::AlbumRename(args) => run_album_rename(args)?,
         Command::Upload(args) => run_upload(args)?,
+        Command::Edit(args) => run_edit(args)?,
         Command::SetDate(args) => run_set_date(args)?,
-        Command::Tag(args) => {
-            client::check_id(&args.id)?;
-            with_saved(|client| run_tag(client, &args))?;
-        }
+        Command::Tag { command } => match command {
+            TagCommand::Face(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag(client, &args))?;
+            }
+            TagCommand::Untag(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_untag(client, &args))?;
+            }
+            TagCommand::Replace(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_replace(client, &args))?;
+            }
+            TagCommand::CreatePerson(args) => {
+                client::check_id(&args.id)?;
+                with_saved(|client| run_tag_create_person(client, &args))?;
+            }
+            TagCommand::RenamePerson(args) => {
+                if let Some(pid) = args.person_id.as_deref() {
+                    client::check_id(pid)?;
+                }
+                with_saved(|client| run_tag_rename_person(client, &args))?;
+            }
+            TagCommand::List { id, json } => {
+                client::check_id(&id)?;
+                with_saved(|client| run_tag_list(client, &id, json))?;
+            }
+            TagCommand::People {
+                name,
+                include_unnamed,
+                json,
+            } => with_saved(|client| {
+                let people = client.people_list(include_unnamed)?;
+                let returned = people.len();
+                let people = people
+                    .into_iter()
+                    .filter(|p| include_unnamed || p.name.is_some())
+                    .filter(|p| {
+                        name.as_deref().is_none_or(|q| {
+                            p.name
+                                .as_deref()
+                                .is_some_and(|n| n.to_lowercase().contains(&q.to_lowercase()))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if json {
+                    print_json(
+                        &serde_json::json!({"people":people,"groups_returned_by_google":returned,"coverage":"groups_returned_by_google"}),
+                    )?;
+                } else {
+                    for p in people {
+                        println!("{}  {}", p.id, p.name.as_deref().unwrap_or("unnamed"));
+                    }
+                }
+                Ok(())
+            })?,
+        },
         Command::Download(args) => {
             client::check_id(&args.id)?;
             with_saved(|client| {
