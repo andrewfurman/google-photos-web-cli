@@ -288,11 +288,12 @@ title did not change. Members of a shared album see the new title. There is no u
 rename it back to the `old_title` printed (JSON: `status`, `album_id`, `alt_id`,
 `old_title`, `title`).
 
-### Edit photo metadata (date, time zone, location, description)
+### Edit photo metadata (date, time zone, location, description, rotation)
 
 `google-photos-web-cli edit` (alias `metadata`) edits any combination of capture date/time,
-time zone/UTC offset, GPS location, and description/caption in one command, verified by
-re-reading `fDcn4b` afterwards (`set-date` remains available as a date-only shortcut):
+time zone/UTC offset, GPS location, description/caption, and server-side rotation in one
+command, verified by re-reading `fDcn4b` afterwards (`set-date` remains available as a
+date-only shortcut):
 
 ```bash
 google-photos-web-cli edit PHOTO_ID \
@@ -304,6 +305,10 @@ google-photos-web-cli edit PHOTO_ID \
 # Time-zone-only change (keeps each photo's wall-clock time):
 google-photos-web-cli edit PHOTO_ID --tz America/New_York --dry-run
 
+# Rotate 90° clockwise, 90° counter-clockwise, or 180°:
+google-photos-web-cli edit PHOTO_ID --rotate 90 --dry-run
+google-photos-web-cli edit PHOTO_ID --rotate left --dry-run   # or -90 / 270 / ccw
+
 # Clear location or description:
 google-photos-web-cli edit PHOTO_ID --clear-location --clear-description --dry-run
 ```
@@ -311,6 +316,8 @@ google-photos-web-cli edit PHOTO_ID --clear-location --clear-description --dry-r
 - **Date & time zone (`DaSgWe`):** `--date`, `--tz`, `--offset`, `--keep-spacing`, `--shift`. Passing `--tz` or `--offset` without `--date` updates only the time zone while keeping the wall-clock time.
 - **Location (`EtUHOe`):** `--lat LAT --lon LON` (decimal degrees; optional `--place-id` and `--scale`), or `--clear-location`.
 - **Description (`AQNOFd`):** `--description TEXT` (alias `--caption`), or `--clear-description`.
+- **Rotation (`qbU1tc`):** `--rotate <90|180|270|-90|left|right|cw|ccw>`. Applies a relative server-side rotation on top of how Google Photos currently displays the photo.
+  > **EXIF orientation note:** `download` saves the original file bytes (including any raw EXIF `Orientation` tag, such as `6`), whereas Google Photos Web and `inspect` automatically apply EXIF orientation. If a script checks orientation from downloaded bytes (for example with Pillow's `PIL.Image.open()`), apply EXIF orientation first (`PIL.ImageOps.exif_transpose(im)`) before deciding whether `--rotate` is needed — otherwise a photo that is already upright in Google Photos will appear sideways locally and get rotated sideways on the server.
 - Target photos by `PHOTO_ID...` or an entire album with `--album TITLE` / `--album-id ID`. Always supports `--dry-run` and `--json`.
 
 ### Change when photos were taken (`set-date` shortcut)
