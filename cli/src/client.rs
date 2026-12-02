@@ -569,6 +569,18 @@ impl PhotosClient {
         Ok(())
     }
 
+    /// Rotate one or more photos by 90° CW, 180°, or 90° CCW (`qbU1tc`; a write).
+    pub fn rotate_items(
+        &mut self,
+        dedup_keys: &[&str],
+        rot: metadata::Rotation,
+    ) -> Result<()> {
+        for chunk in dedup_keys.chunks(metadata::ROTATE_WRITE_BATCH) {
+            self.rpc("qbU1tc", metadata::rotate_payload(chunk, rot))?;
+        }
+        Ok(())
+    }
+
     /// Library items that already hold a file with this SHA-1 (`swbisb`; read-only).
     pub fn find_by_hash(&mut self, sha1: &str) -> Result<Vec<upload::Stored>> {
         let data = self.rpc("swbisb", upload::hash_lookup_payload(sha1))?;

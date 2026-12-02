@@ -1065,7 +1065,7 @@ a different person already has that exact name unless --force is passed."#
 }
 
 #[derive(Args)]
-#[command(group = clap::ArgGroup::new("edit_action").required(true).multiple(true).args(["date", "shift", "tz", "offset", "lat", "clear_location", "description", "clear_description"]))]
+#[command(group = clap::ArgGroup::new("edit_action").required(true).multiple(true).args(["date", "shift", "tz", "offset", "lat", "clear_location", "description", "clear_description", "rotate"]))]
 struct EditArgs {
     /// Photo IDs from 'search' or 'upload' (or use --album/--album-id)
     #[arg(value_name = "PHOTO_ID", required_unless_present_any = ["album", "album_id"], conflicts_with_all = ["album", "album_id"])]
@@ -1112,6 +1112,9 @@ struct EditArgs {
     /// Remove the photo's description / caption text
     #[arg(long, help_heading = "Description")]
     clear_description: bool,
+    /// Rotate photo(s): 90/right/cw, 180, or 270/-90/left/ccw
+    #[arg(long, value_name = "DEGREES", allow_hyphen_values = true, help_heading = "Orientation")]
+    rotate: Option<String>,
     /// Preview old and new values without writing anything
     #[arg(long)]
     dry_run: bool,
@@ -1137,6 +1140,8 @@ struct EditReport {
     old_description: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotated: Option<String>,
     error: Option<String>,
 }
 
@@ -1219,6 +1224,11 @@ fn run_edit(mut args: EditArgs) -> Result<()> {
     let date_spec = edit_date_plan(&args)?;
     let loc_spec = edit_location_plan(&args)?;
     let desc_spec = edit_description_plan(&args);
+    let rot_spec = args
+        .rotate
+        .as_deref()
+        .map(metadata::Rotation::parse)
+        .transpose()?;
     let mut seen = std::collections::HashSet::new();
     args.photo_ids.retain(|id| seen.insert(id.clone()));
 
@@ -1251,6 +1261,7 @@ fn run_edit(mut args: EditArgs) -> Result<()> {
                     new_location: None,
                     old_description: None,
                     new_description: None,
+                    rotated: None,
                     error: Some(format!("{e:#}")),
                 }),
             }
@@ -1299,10 +1310,17 @@ fn run_edit(mut args: EditArgs) -> Result<()> {
         touched.extend(&date_write_indices);
         touched.extend(&loc_write_indices);
         touched.extend(&desc_write_indices);
+        if rot_spec.is_some() {
+            touched.extend(0..items.len());
+        }
 
         let mut after: std::collections::HashMap<String, Result<metadata::MetadataItem>> =
             std::collections::HashMap::new();
         if !args.dry_run && !touched.is_empty() {
+            if let Some(rot) = rot_spec {
+                let dkeys: Vec<&str> = items.iter().map(|i| i.dedup_key.as_str()).collect();
+                client.rotate_items(&dkeys, rot)?;
+            }
             if let Some(targets) = &date_targets {
                 if !dated_owned.is_empty() {
                     let changes: Vec<(&dates::DatedItem, dates::Target)> = dated_owned
@@ -1415,6 +1433,7 @@ fn run_edit(mut args: EditArgs) -> Result<()> {
                 new_location: final_loc,
                 old_description: desc_spec.as_ref().map(|_| item.description.clone()),
                 new_description: final_desc,
+                rotated: rot_spec.map(|r| r.label().to_owned()),
                 error,
             });
         }
@@ -1449,6 +1468,9 @@ fn run_edit(mut args: EditArgs) -> Result<()> {
                     old.as_deref().unwrap_or(""),
                     new.as_deref().unwrap_or("")
                 ));
+            }
+            if let Some(rot) = &r.rotated {
+                parts.push(format!("rotate: {rot}"));
             }
             println!(
                 "{:<12} {}  {}  {}{}",

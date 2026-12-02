@@ -14,6 +14,61 @@ use serde_json::{json, Value};
 /// Items per `EtUHOe` location write batch.
 pub const LOCATION_WRITE_BATCH: usize = 50;
 
+/// Items per `qbU1tc` rotate write batch.
+pub const ROTATE_WRITE_BATCH: usize = 50;
+
+/// Clockwise/counter-clockwise rotation enum for `qbU1tc` (`PhotosWebRotateItems`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// +90 degrees clockwise (rotate right).
+    Cw90,
+    /// 180 degrees.
+    Deg180,
+    /// -90 degrees / 270 degrees clockwise (rotate left).
+    Ccw90,
+}
+
+impl Rotation {
+    /// Parse a user-supplied rotation value (`90`, `180`, `270`, `-90`, `left`, `right`, `cw`, `ccw`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "90" | "+90" | "cw" | "90cw" | "right" => Ok(Self::Cw90),
+            "180" | "+180" | "-180" => Ok(Self::Deg180),
+            "270" | "+270" | "-90" | "ccw" | "90ccw" | "left" => Ok(Self::Ccw90),
+            other => bail!(
+                "Invalid --rotate value {other:?}. Use 90/right/cw, 180, or 270/-90/left/ccw"
+            ),
+        }
+    }
+
+    /// Wire enum value expected by Google Photos `PhotosWebRotateItems` (`qbU1tc`).
+    pub fn wire_code(self) -> i32 {
+        match self {
+            Self::Cw90 => 2,
+            Self::Deg180 => 3,
+            Self::Ccw90 => 4,
+        }
+    }
+
+    /// Human-readable label for CLI output and JSON reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cw90 => "90° CW",
+            Self::Deg180 => "180°",
+            Self::Ccw90 => "90° CCW",
+        }
+    }
+}
+
+/// `qbU1tc` (`PhotosWebRotateItems`) request payload to rotate one or more library items.
+pub fn rotate_payload(dedup_keys: &[&str], rot: Rotation) -> Value {
+    let items: Vec<Value> = dedup_keys
+        .iter()
+        .map(|k| json!([[null, k], [rot.wire_code()]]))
+        .collect();
+    json!([items, null])
+}
+
 /// Tolerance when confirming written coordinates from Google's 1e7-scaled reply (~1 meter).
 const COORD_TOLERANCE: f64 = 1e-5;
 
