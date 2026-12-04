@@ -398,10 +398,45 @@ different `--output` path. `search --download` retains successes, reports each
 failure, and exits nonzero if any failed. JSON adds `downloads` and
 `download_errors`; progress/errors go to stderr.
 
+## Summarize a day or search with DeepSeek
+
+`summary` (alias `day-summary`) opens `photos.google.com` in headless Chrome using your saved CLI
+session cookies, zooms out so a dense single-page grid fits cleanly in one screenshot, and sends
+that screenshot to OpenRouter for a ~300-word summary of the highlights.
+
+```bash
+# Summarize today's photos (default)
+google-photos-web-cli summary
+google-photos-web-cli day-summary --date 2026-12-04
+google-photos-web-cli summary --date yesterday --json
+
+# Summarize any search query or date range
+google-photos-web-cli summary "December 2005"
+google-photos-web-cli summary --query "December 2005" --zoom 0.45
+google-photos-web-cli summary --from 2026-11-01 --to 2026-11-07 --json
+```
+
+Useful flags:
+
+- `--date today|yesterday|YYYY-MM-DD`: summarize a single day (defaults to `today` when no query or range is given).
+- `--from YYYY-MM-DD` / `--to YYYY-MM-DD`: summarize a date range (can also be combined with a query).
+- `--zoom FLOAT` (default `0.5`) and `--viewport WIDTHxHEIGHT` (default `1920x1400`): adjust grid density.
+- `--save-screenshot PATH`: optionally write the captured PNG screenshot to disk.
+- `--chrome PATH` (or `GPHOTOS_CHROME_BIN`): override the Chrome/Chromium executable path.
+- `--json`: return structured JSON with `query`, `date`, `from`, `to`, `url`, `model`, `provider`, `upstream_provider`, `latency_ms`, `screenshot_bytes`, and `analysis`.
+
+Configuration (read from environment variables first, then from the CLI's `.env` file):
+
+- `OPENROUTER_API_KEY` (required): your OpenRouter API key.
+- `OPENROUTER_VISION_MODEL` (optional, default `deepseek/deepseek-v4.1-flash-1017`): vision model ID.
+- `OPENROUTER_VISION_PROVIDER` (optional, default `baseten/fast`): pins OpenRouter provider routing with `allow_fallbacks: false` (set to `""` to let OpenRouter choose automatically, or pass a JSON object).
+- `OPENROUTER_VISION_REASONING` (optional, default `off`): sends `{"enabled": false}` by default (set to `""` to omit, an effort like `low`, or a JSON object).
+
 ## Session file and sample.env
 
-The root [sample.env](sample.env) contains one placeholder setting:
-`GPHOTOS_SESSION`. It does not contain a usable credential.
+The root [sample.env](sample.env) contains placeholder settings for
+`GPHOTOS_SESSION`, `OPENROUTER_API_KEY`, and optional `OPENROUTER_VISION_*`
+overrides. It does not contain usable credentials.
 
 The default saved session file is:
 

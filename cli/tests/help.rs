@@ -27,11 +27,15 @@ fn help_explains_auth_search_download_and_refresh_without_authenticating() {
         "album-rename NEW_TITLE",
         "set-date PHOTO_ID...",
         "--keep-spacing",
+        "summary [QUERY]",
     ] {
         assert!(text.contains(phrase), "missing {phrase}");
     }
     for command in [
         vec!["help", "search"],
+        vec!["summary", "--help"],
+        vec!["day-summary", "--help"],
+        vec!["help", "summary"],
         vec!["auth", "chrome", "--help"],
         vec!["download", "--help"],
         vec!["inspect", "--help"],
@@ -474,4 +478,36 @@ fn album_rename_rejects_bad_input_before_reading_a_session() {
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(!err.contains("session file"), "{args:?}: {err}");
     }
+}
+
+#[test]
+fn summary_validates_arguments_and_missing_openrouter_key_before_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["summary", "a", "--query", "b"],
+        vec!["summary", "--date", "2026-12-04", "--from", "2026-12-01"],
+        vec!["summary", "--from", "2026-12-10", "--to", "2026-12-01"],
+        vec!["summary", "--zoom", "0.05"],
+        vec!["summary", "--viewport", "bad"],
+    ] {
+        let out = bin()
+            .env("GPHOTOS_SESSION_FILE", dir.path().join("none.env"))
+            .env_remove("GPHOTOS_SESSION")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+
+    let missing_key = bin()
+        .env("GPHOTOS_SESSION_FILE", dir.path().join("none.env"))
+        .env_remove("GPHOTOS_SESSION")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["summary", "--date", "2026-12-04"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_key.status.code(), Some(1));
+    let stderr = String::from_utf8(missing_key.stderr).unwrap();
+    assert!(stderr.contains("OPENROUTER_API_KEY"), "{stderr}");
 }

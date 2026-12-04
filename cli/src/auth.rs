@@ -163,6 +163,22 @@ pub fn load() -> Result<Session> {
     session.source = Some(path);
     Ok(session)
 }
+
+/// Read an environment variable from the process environment first, falling back to the
+/// configured session `.env` file (`--session-file`, `GPHOTOS_SESSION_FILE`, or default).
+pub fn env_or_session_file(key: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(key) {
+        return Some(value);
+    }
+    let path = session_path().ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for (k, v) in dotenvy::from_read_iter(text.as_bytes()).flatten() {
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
+}
 pub fn logout() -> Result<()> {
     let path = session_path()?;
     match std::fs::read_to_string(&path) {

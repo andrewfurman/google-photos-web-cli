@@ -2,9 +2,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use google_photos_web_cli::{
     auth::{self, Session},
+    browser,
     client::{self, PhotosClient, SearchOptions, SearchSort},
     dates, keepalive,
     protocol::SessionExpired,
+    summary, vision,
 };
 use std::path::PathBuf;
 
@@ -32,6 +34,7 @@ COMMANDS:
     auth migrate-keychain   One-time upgrade from version 0.1 (macOS)
   Read (never changes your library)
     search [QUERY]          Search by text, people, place, dates; optionally download
+    summary [QUERY]         Screenshot Google Photos grid and summarize with DeepSeek (alias: day-summary)
     albums                  List albums available for adding photos
     people                  List face groups (people) and their IDs
     inspect PHOTO_ID        Show a photo's metadata and detected faces
@@ -49,6 +52,9 @@ EXAMPLES:
   google-photos-web-cli search "Paris October 2026" --limit 50
   google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31
   google-photos-web-cli search beach --all --json > results.json
+  google-photos-web-cli summary
+  google-photos-web-cli summary --date 2026-12-04 --json
+  google-photos-web-cli summary "December 2005"
   google-photos-web-cli albums --json
   google-photos-web-cli album-add AF1QipExamplePhotoId --album "Artwork" --dry-run
   google-photos-web-cli upload IMG_0001.jpg clip.mp4 --album "Trip" --create-album
@@ -61,7 +67,7 @@ EXAMPLES:
   google-photos-web-cli set-date --album "Trip" --date 2026-11-22T10:00 --keep-spacing --dry-run
 
 MORE HELP:  google-photos-web-cli <command> --help   (or: help <command>, e.g. help search)
-OUTPUT:     readable text by default; --json on search, people, inspect, download,
+OUTPUT:     readable text by default; --json on search, summary, people, inspect, download,
             albums, album-add/-create/-rename, upload, tag, set-date, auth status.
 SAFETY:     Add --dry-run to preview upload, album-create/-add/-rename, tag, set-date.
             Album additions require --yes. Uploads skip files already in the library.
@@ -129,6 +135,33 @@ limits, including --all. JSON includes ordering, people, person_match,
 candidates_checked, complete, stop_reason, and next_page_token.
 --download DIRECTORY downloads displayed matches without changing the library."#)]
     Search(SearchArgs),
+    /// Screenshot Google Photos for a day or search query and summarize highlights with DeepSeek
+    #[command(
+        alias = "day-summary",
+        after_help = r#"Examples:
+  google-photos-web-cli summary
+  google-photos-web-cli day-summary --date 2026-12-04
+  google-photos-web-cli summary --date yesterday --json
+  google-photos-web-cli summary "December 2005"
+  google-photos-web-cli summary --query "December 2005" --zoom 0.45
+  google-photos-web-cli summary --from 2026-11-01 --to 2026-11-07 --json
+
+Opens photos.google.com in headless Chrome using your saved CLI session cookies,
+zooms out so a dense single-page grid fits in one screenshot, and sends that
+screenshot to OpenRouter (default: deepseek/deepseek-v4.1-flash-1017 via
+baseten/fast with reasoning off) for a ~300-word summary.
+
+Defaults to today when no QUERY, --query, --date, --from, or --to is given.
+Read-only: never modifies your library.
+
+ENVIRONMENT:
+  OPENROUTER_API_KEY          Required (read from env or the CLI's .env file)
+  OPENROUTER_VISION_MODEL     Override model (default: deepseek/deepseek-v4.1-flash-1017)
+  OPENROUTER_VISION_PROVIDER  Override provider routing (default: baseten/fast; "" for auto)
+  OPENROUTER_VISION_REASONING Override reasoning (default: off; "" to omit)
+  GPHOTOS_CHROME_BIN          Override Chrome/Chromium executable path"#
+    )]
+    Summary(SummaryArgs),
     /// List albums available in the Google Photos Add to album picker
     #[command(
         after_help = "Examples:\n  google-photos-web-cli albums\n  google-photos-web-cli albums --json\n\nRead-only. Use an ID with 'album-add --album-id'.\nJSON adds alt_id when Google gives an album a second ID (as in its /album/ID link)."
@@ -365,6 +398,44 @@ enum AuthCommand {
         after_help = "Examples:\n  google-photos-web-cli auth logout\n\nSame as top-level 'logout'. Exported copies stay valid and your browser stays signed in."
     )]
     Logout,
+}
+#[derive(Args)]
+struct SummaryArgs {
+    /// Search query (e.g. "December 2005"); omit to summarize today
+    positional_query: Option<String>,
+    /// Explicit search query (alternative to positional QUERY)
+    #[arg(long = "query", value_name = "QUERY")]
+    query: Option<String>,
+    /// Single day to summarize: today, yesterday, or YYYY-MM-DD (default: today when no query/range)
+    #[arg(long)]
+    date: Option<String>,
+    /// Start date for a date range, YYYY-MM-DD (or today/yesterday)
+    #[arg(long)]
+    from: Option<String>,
+    /// End date for a date range, YYYY-MM-DD (or today/yesterday)
+    #[arg(long)]
+    to: Option<String>,
+    /// CSS zoom factor for the photo grid (0.2 to 2.0)
+    #[arg(long, default_value_t = browser::DEFAULT_ZOOM)]
+    zoom: f64,
+    /// Headless Chrome viewport dimensions, WIDTHxHEIGHT
+    #[arg(long, default_value = "1920x1400")]
+    viewport: String,
+    /// Milliseconds to wait for thumbnails to settle after zooming
+    #[arg(long, default_value_t = browser::DEFAULT_WAIT_MS)]
+    wait_ms: u64,
+    /// Optional path to save the captured PNG screenshot
+    #[arg(long)]
+    save_screenshot: Option<PathBuf>,
+    /// Path to Chrome or Chromium executable [env: GPHOTOS_CHROME_BIN]
+    #[arg(long)]
+    chrome: Option<PathBuf>,
+    /// Custom vision prompt sent with the screenshot
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Print machine-readable JSON (query/date, model, provider, latency_ms, analysis)
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Args)]
 struct SearchArgs {
@@ -1293,6 +1364,79 @@ fn with_search_session<T>(mut search: impl FnMut(&mut PhotosClient) -> Result<T>
     client.save()?;
     run_and_save(client, search)
 }
+fn run_summary(args: SummaryArgs) -> Result<()> {
+    let target = summary::resolve_target(
+        args.positional_query.as_deref(),
+        args.query.as_deref(),
+        args.date.as_deref(),
+        args.from.as_deref(),
+        args.to.as_deref(),
+        summary::local_today(),
+    )?;
+    let zoom = browser::validate_zoom(args.zoom)?;
+    let (viewport_width, viewport_height) = browser::parse_viewport(&args.viewport)?;
+    let vision_cfg = vision::OpenRouterConfig::load()?;
+    let session = auth::load()?;
+    let url = target.photos_url(session.account_index)?;
+
+    let capture = browser::capture_photos_screenshot(
+        &session,
+        &browser::CaptureOptions {
+            url: url.clone(),
+            viewport_width,
+            viewport_height,
+            zoom,
+            wait_ms: args.wait_ms,
+            chrome_bin: args.chrome,
+        },
+    )?;
+
+    if let Some(path) = &args.save_screenshot {
+        std::fs::write(path, &capture.png_bytes)
+            .with_context(|| format!("Could not save screenshot to {}", path.display()))?;
+    }
+
+    let prompt = vision::build_summary_prompt(&target.label, args.prompt.as_deref());
+    let result = vision::analyze_screenshot(&vision_cfg, &prompt, &capture.png_bytes)?;
+
+    if args.json {
+        print_json(&serde_json::json!({
+            "label": target.label,
+            "query": target.query,
+            "date": target.date,
+            "from": target.from,
+            "to": target.to,
+            "search_query": target.search_query,
+            "url": capture.final_url,
+            "model": result.model,
+            "provider": result.provider,
+            "upstream_provider": result.upstream_provider,
+            "latency_ms": result.latency_ms,
+            "screenshot_bytes": capture.png_bytes.len(),
+            "screenshot_path": args.save_screenshot,
+            "analysis": result.analysis,
+            "usage": result.usage,
+        }))?;
+    } else {
+        println!("Summary for: {}", target.label);
+        println!(
+            "Model: {} | Provider: {} | Latency: {} ms",
+            result.model,
+            result
+                .upstream_provider
+                .as_deref()
+                .unwrap_or(&result.provider),
+            result.latency_ms
+        );
+        if let Some(path) = &args.save_screenshot {
+            println!("Screenshot: {}", path.display());
+        }
+        println!();
+        println!("{}", result.analysis);
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     if let Some(path) = cli.session_file {
         std::env::set_var("GPHOTOS_SESSION_FILE", path);
@@ -1394,6 +1538,7 @@ fn run(cli: Cli) -> Result<()> {
             auth::logout()?;
             println!("Local session file cleared. Chrome and exported copies remain signed in. Unset GPHOTOS_SESSION too if you supplied it in your shell.");
         }
+        Command::Summary(args) => run_summary(args)?,
         Command::Search(args) => {
             let dates = google_photos_web_cli::search::DateRange::parse(
                 args.from.as_deref(),
@@ -2025,5 +2170,61 @@ mod argument_tests {
             panic!("wrong command")
         };
         assert!(date_plan(&args).is_err(), "two time zones for one date");
+    }
+
+    #[test]
+    fn summary_and_day_summary_parse_today_date_ranges_and_queries() {
+        let cli = Cli::try_parse_from(["google-photos-web-cli", "summary"]).unwrap();
+        let Command::Summary(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert!(args.positional_query.is_none());
+        assert!(args.query.is_none());
+        assert!(args.date.is_none());
+        assert!(!args.json);
+
+        let cli = Cli::try_parse_from([
+            "google-photos-web-cli",
+            "day-summary",
+            "--date",
+            "2026-12-04",
+            "--zoom",
+            "0.45",
+            "--viewport",
+            "1920x1400",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Summary(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.date.as_deref(), Some("2026-12-04"));
+        assert!((args.zoom - 0.45).abs() < f64::EPSILON);
+        assert!(args.json);
+
+        let cli =
+            Cli::try_parse_from(["google-photos-web-cli", "summary", "December 2005"]).unwrap();
+        let Command::Summary(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.positional_query.as_deref(), Some("December 2005"));
+
+        let cli = Cli::try_parse_from([
+            "google-photos-web-cli",
+            "summary",
+            "--query",
+            "December 2005",
+            "--from",
+            "2005-12-01",
+            "--to",
+            "2005-12-31",
+        ])
+        .unwrap();
+        let Command::Summary(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.query.as_deref(), Some("December 2005"));
+        assert_eq!(args.from.as_deref(), Some("2005-12-01"));
+        assert_eq!(args.to.as_deref(), Some("2005-12-31"));
     }
 }
