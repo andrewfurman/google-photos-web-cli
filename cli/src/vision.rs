@@ -23,7 +23,7 @@ const MAX_PROMPT_CHARS: usize = 4_000;
 const MAX_RESPONSE_CHARS: usize = 8_000;
 const RETRY_DELAY_MS: u64 = 1_500;
 
-const SYSTEM_PROMPT: &str = "You analyze screenshots of Google Photos grids. Describe the visible photos accurately and concisely. Do not invent people, places, dates, or text that are not clearly visible in the screenshot.";
+const SYSTEM_PROMPT: &str = "You write concise, natural personal day or period summaries based on someone's photos. Write directly about what happened (activities, outings, moments, scenes, and notable saved screenshots or notes). Never describe the Google Photos website UI, search bar, grid layout, rows, headings, or refer to 'this screenshot'. Do not invent names, locations, or text that are not clearly visible.";
 
 // Deliberately does not implement Debug: this holds the API key.
 #[derive(Clone)]
@@ -192,12 +192,12 @@ pub fn build_summary_prompt(label: &str, custom_prompt: Option<&str>) -> String 
         return custom.chars().take(MAX_PROMPT_CHARS).collect();
     }
     format!(
-        "This is a zoomed-out screenshot of a Google Photos grid for: {label}. \
-Write a concise, specific yet succinct summary of roughly 250-300 words highlighting what is shown. \
-Cover the main moments, settings, activities, people or subjects (without guessing names not shown), \
-notable screenshots/documents or standout images, and the overall theme or arc of the photos. \
-If the screenshot shows no photos or an empty search result, state that clearly in 1-2 sentences. \
-Use plain prose or tight bullet points; do not pad with generic filler."
+        "Summarize the highlights of {label} directly from the photos shown, in roughly 200-300 words. \
+Write as a crisp recap of what happened (the outings, activities, settings, moments with people, \
+and any notable phone screenshots or captures from the day/period) rather than describing a webpage or photo grid. \
+Do not mention Google Photos, the search bar, rows, thumbnails, headings like 'Most relevant' or 'Today', or 'this screenshot'. \
+Be specific about concrete visual details without guessing names or places that are not visible. \
+If there are no photos visible, state that clearly in 1-2 sentences."
     )
 }
 
