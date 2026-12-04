@@ -336,6 +336,7 @@ google-photos-web-cli tag PHOTO_ID --face-id FACE_ID --person-id GROUP_ID --json
   the same person is left alone. New people cannot be created or named here.
 - `--dry-run` prints the exact request (`k9FTge` payload) and sends nothing.
 - The write is sent once (never retried) and confirmed from Google's response.
+- **Google Photos limitation (no manual face-box creation):** Neither the Google Photos web UI nor the `k9FTge` backend RPC supports drawing or creating a new face bounding box at custom coordinates. You can only tag faces that Google Photos' server-side detector has already boxed (returned in `inspect` with a `face_id`). If a person appears in a photo without a detected face box, the only workaround is to include their full name in the photo's description so Google Photos text search can still find it. *(Manually verified in the Google Photos web UI by Andrew Furman on Thursday, December 3, 2026.)*
 
 ### Pagination and long result lists
 
