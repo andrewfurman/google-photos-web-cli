@@ -359,7 +359,8 @@ candidates when local verification is needed. With `--all`, the default caps are
 the CLI returns collected matches and a continuation token for remaining pages.
 
 See [Google Photos rate limits and timeouts](docs/RATE_LIMITS.md) for observed
-server responses, CLI limits, and how to retry or resume.
+server responses (`RPC code 8: RESOURCE_EXHAUSTED`), CLI limits, how to retry
+or resume, and batch-search patterns for staying under the search quota.
 
 Text searches default to `--sort relevant`. Use `--sort recent` for Google's
 recent matching set. These are separate result sets, like the sections in Chrome.

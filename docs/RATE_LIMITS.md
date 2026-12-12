@@ -12,6 +12,66 @@ search quota, how it is scoped, or when it resets.
 - Importing the Chrome session again did not restore keyword search. Both modes
   were still limited after a 45-second cooldown. The cooldown was a test
   interval. Google supplied no reset time.
+
+## Observed on December 12, 2026
+
+- Running ~20-30 distinct keyword searches back-to-back, especially with
+  multi-page pagination (3-5 pages per query, roughly 60-100+ search RPCs over
+  a few minutes), triggered `RPC code 8: RESOURCE_EXHAUSTED` across subsequent
+  keyword searches.
+- Launching multiple `google-photos-web-cli search` processes in parallel
+  (6-8 concurrent subprocesses) accelerated throttling and caused per-command
+  timeouts. The CLI's built-in 350 ms RPC spacing only applies within a single
+  process, not across concurrent processes.
+- Combining a text query with `--from` / `--to` multiplies RPC work because the
+  CLI verifies capture-date metadata locally across up to 100 candidates per
+  query.
+- Very broad single-word terms (for example `"medical"` or `"pharmacy"`) can
+  stall and hit `stop_reason: time_limit` with 0 items under `--sort recent`,
+  whereas `--sort relevant` returns results quickly.
+- **Downloads stayed unaffected:** While keyword search returned
+  `RESOURCE_EXHAUSTED`, full-size `download` calls continued working without
+  throttling (70+ consecutive downloads succeeded with 0 errors).
+- **Cooldown duration:** After tripping `RESOURCE_EXHAUSTED`, a single small
+  query (`--limit 10`) briefly succeeded ~25 minutes later, but immediately
+  starting another batch tripped `RESOURCE_EXHAUSTED` again on the first query.
+  Plan on a multi-hour or next-day cooldown once the account-level search
+  quota is exhausted.
+
+## Staying under the search quota
+
+When scripting multi-query or multi-year sweeps, follow these patterns to avoid
+tripping `RESOURCE_EXHAUSTED`:
+
+1. **Run searches sequentially, never in parallel.** Use a single worker and
+   sleep **2-5 seconds** between separate CLI invocations (the CLI's 350 ms
+   spacing only applies inside one process).
+2. **Stop immediately on `RESOURCE_EXHAUSTED` or empty pages.** If stderr
+   reports `RPC code 8` / `RESOURCE_EXHAUSTED`, or a paginated response returns
+   `items: []`, abort the remaining queries right away instead of retrying or
+   continuing to paginate.
+3. **Avoid `--from` / `--to` on text searches.** Run text queries with
+   `--sort recent --limit 30 --json` (no date flags) and filter `taken_at`
+   locally in your script. For short recent windows (for example the last 7-30
+   days), prefer a single **date-only** timeline search
+   (`search --from YYYY-MM-DD --to YYYY-MM-DD --all --json`), which uses
+   Google's chronological feed (100 items per page) instead of running dozens of
+   keyword RPCs.
+4. **Scope deep historical searches server-side with year terms.** Instead of
+   paginating 5-10 pages backward through recent years, include the year in the
+   query (for example `"receipt 2024"` or `"statement 2024"`) and fetch one
+   page (`--limit 30`).
+5. **Use specific entity or phrase queries under `--sort recent`.** Specific
+   multi-word phrases and vendor/organization names return in 2-5 seconds and
+   often reach years back in a single page. Reserve `--sort relevant` for
+   broader single-word terms that stall under `--sort recent`.
+6. **Cache raw search JSON to disk.** One `--limit 30` pass on specific queries
+   often surfaces matches from prior years. Saving the raw JSON lets you triage
+   and download older items later with zero additional search RPCs.
+7. **Cap batch sizes per session.** Keep a single run to roughly **15-20 search
+   RPCs** (one page per query), and split multi-year backfills across separate
+   sessions or days.
+
 ## How searches retry
 
 Searches retry RPC code 8 and HTTP 429. They honor `Retry-After` in seconds or as
