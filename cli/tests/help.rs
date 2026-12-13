@@ -27,12 +27,15 @@ fn help_explains_auth_search_download_and_refresh_without_authenticating() {
         "album-rename NEW_TITLE",
         "set-date PHOTO_ID...",
         "--keep-spacing",
+        "search-batch [QUERY]...",
         "summary [QUERY]",
     ] {
         assert!(text.contains(phrase), "missing {phrase}");
     }
     for command in [
         vec!["help", "search"],
+        vec!["search-batch", "--help"],
+        vec!["help", "search-batch"],
         vec!["summary", "--help"],
         vec!["day-summary", "--help"],
         vec!["help", "summary"],
@@ -179,6 +182,21 @@ fn invalid_inputs_fail_before_accessing_keychain() {
             "--date",
             "2026-11-22",
         ],
+        vec!["search-batch"],
+        vec!["search-batch", "receipt", "--year", "24"],
+        vec!["search-batch", "receipt", "--limit", "0"],
+        vec!["search-batch", "receipt", "--delay-ms", "60001"],
+        vec!["search-batch", "receipt", "--min-hits", "0"],
+        vec!["search-batch", "--cache-only", "--no-cache"],
+        vec!["search-batch", "receipt", "--cache-only", "--refresh"],
+        vec![
+            "search-batch",
+            "receipt",
+            "--from",
+            "2024-12-31",
+            "--to",
+            "2024-01-01",
+        ],
     ] {
         Command::new(assert_cmd::cargo::cargo_bin!("google-photos-web-cli"))
             .args(args)
@@ -302,6 +320,30 @@ fn detailed_help_documents_filters_pagination_metadata_and_session_refresh() {
                 "several albums",
                 "--allow-duplicate",
                 "exit 1",
+            ],
+        ),
+        (
+            vec!["help", "search-batch"],
+            vec![
+                "Examples:",
+                "google-photos-web-cli search-batch",
+                "--query-file",
+                "--year",
+                "--sort",
+                "--limit",
+                "--delay-ms",
+                "--max-seconds",
+                "--from",
+                "--to",
+                "--min-hits",
+                "--cache",
+                "--cache-ttl-hours",
+                "--refresh",
+                "--cache-only",
+                "--no-cache",
+                "--json",
+                "RESOURCE_EXHAUSTED",
+                "2500",
             ],
         ),
         (
@@ -510,4 +552,99 @@ fn summary_validates_arguments_and_missing_openrouter_key_before_browser() {
     assert_eq!(missing_key.status.code(), Some(1));
     let stderr = String::from_utf8(missing_key.stderr).unwrap();
     assert!(stderr.contains("OPENROUTER_API_KEY"), "{stderr}");
+}
+
+#[test]
+fn search_batch_cache_only_works_without_session_and_is_listed_as_read() {
+    let text = String::from_utf8(bin().arg("--help").output().unwrap().stdout).unwrap();
+    let reads = text
+        .split("Read (never changes your library)")
+        .nth(1)
+        .unwrap()
+        .split("Change (writes")
+        .next()
+        .unwrap();
+    assert!(reads.contains("search-batch [QUERY]..."));
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_file = dir.path().join("search-cache.json");
+    let cache = serde_json::json!({
+        "version": 1,
+        "updated_at": "2024-08-20T00:00:00Z",
+        "queries": {
+            "recent|30|receipt 2024": {
+                "query": "receipt 2024",
+                "sort": "recent",
+                "limit": 30,
+                "fetched_at": "2024-08-20T00:00:00Z",
+                "complete": true,
+                "stop_reason": "complete",
+                "next_page_token": null,
+                "item_ids": ["AF1QipOne", "AF1QipTwo"]
+            },
+            "recent|30|invoice 2024": {
+                "query": "invoice 2024",
+                "sort": "recent",
+                "limit": 30,
+                "fetched_at": "2024-08-20T00:00:00Z",
+                "complete": true,
+                "stop_reason": "complete",
+                "next_page_token": null,
+                "item_ids": ["AF1QipOne"]
+            }
+        },
+        "items": {
+            "AF1QipOne": {
+                "id": "AF1QipOne",
+                "filename": "receipt_01.jpg",
+                "taken_at": "2024-05-10T10:00:00Z",
+                "width": 1000,
+                "height": 800,
+                "media_type": "image",
+                "url": "https://photos.google.com/u/0/photo/AF1QipOne",
+                "matched_queries": ["invoice 2024", "receipt 2024"]
+            },
+            "AF1QipTwo": {
+                "id": "AF1QipTwo",
+                "filename": "receipt_02.jpg",
+                "taken_at": "2023-11-01T10:00:00Z",
+                "width": 1000,
+                "height": 800,
+                "media_type": "image",
+                "url": "https://photos.google.com/u/0/photo/AF1QipTwo",
+                "matched_queries": ["receipt 2024"]
+            }
+        }
+    });
+    std::fs::write(&cache_file, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+
+    let out = bin()
+        .env("GPHOTOS_SESSION_FILE", dir.path().join("missing.env"))
+        .env_remove("GPHOTOS_SESSION")
+        .args([
+            "search-batch",
+            "--cache-only",
+            "--cache",
+            cache_file.to_str().unwrap(),
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-12-31",
+            "--min-hits",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["cache_only"], true);
+    assert_eq!(result["rate_limited"], false);
+    assert_eq!(result["total_matched"], 1);
+    assert_eq!(result["items"][0]["id"], "AF1QipOne");
+    assert_eq!(result["items"][0]["hit_count"], 2);
 }

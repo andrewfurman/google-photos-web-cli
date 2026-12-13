@@ -31,6 +31,7 @@ pub struct SearchOptions {
     pub sort: Option<SearchSort>,
     pub max_seconds: u64,
     pub dates: crate::search::DateRange,
+    pub fail_fast_on_rate_limit: bool,
 }
 impl Default for SearchOptions {
     fn default() -> Self {
@@ -40,6 +41,7 @@ impl Default for SearchOptions {
             sort: None,
             max_seconds: 120,
             dates: crate::search::DateRange::default(),
+            fail_fast_on_rate_limit: false,
         }
     }
 }
@@ -123,6 +125,7 @@ fn retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Durati
 
 fn retry_search<T>(
     deadline: Instant,
+    fail_fast_on_rate_limit: bool,
     mut request: impl FnMut(Duration) -> Result<T>,
 ) -> Result<Option<T>> {
     let mut backoff = Duration::from_secs(1);
@@ -138,6 +141,9 @@ fn retry_search<T>(
                 let Some(limit) = error.downcast_ref::<RateLimit>() else {
                     return Err(error);
                 };
+                if fail_fast_on_rate_limit {
+                    return Err(error);
+                }
                 let delay = limit.retry_after.unwrap_or(backoff);
                 if delay >= deadline.saturating_duration_since(Instant::now()) {
                     eprintln!("{limit} The retry would exceed the search time budget.");
@@ -222,6 +228,17 @@ impl PhotosClient {
             rpc_endpoint: None,
         };
         Ok(client)
+    }
+    #[cfg(test)]
+    pub fn new_for_test(rpc_endpoint: String) -> Self {
+        Self {
+            http: Client::builder().no_proxy().build().unwrap(),
+            cookies: Arc::new(CookieStoreMutex::default()),
+            session: Session::new(&cookie_store::CookieStore::default(), 0, None).unwrap(),
+            globals: json!({"Im6cmf":"/_","FdrFJe":"","cfb2h":"","SNlM0e":""}),
+            last_request: Instant::now() - Duration::from_secs(1),
+            rpc_endpoint: Some(rpc_endpoint),
+        }
     }
     pub fn enable_chrome_refresh(&mut self) {
         self.session.local_chrome_account = self.account_email().map(str::to_owned);
@@ -692,7 +709,7 @@ impl PhotosClient {
         for page_num in 0..MAX_PEOPLE_PAGES {
             let payload = protocol::people_payload(token.as_deref());
             let data = if let Some(deadline) = deadline {
-                retry_search(deadline, |remaining| {
+                retry_search(deadline, false, |remaining| {
                     self.rpc_with_timeout("yQelMe", &payload, remaining)
                 })?
                 .context("Search time limit reached while resolving people. Retry with the same filters and page token, if supplied")?
@@ -889,9 +906,10 @@ impl PhotosClient {
                     ),
                 )
             };
-            let Some(data) = retry_search(deadline, |remaining| {
-                self.rpc_with_timeout(rpc, &payload, remaining)
-            })?
+            let Some(data) =
+                retry_search(deadline, options.fail_fast_on_rate_limit, |remaining| {
+                    self.rpc_with_timeout(rpc, &payload, remaining)
+                })?
             else {
                 next = Some(encode_cursor(&cursor)?);
                 stop_reason = "time_limit".into();
@@ -944,9 +962,13 @@ impl PhotosClient {
                                 .iter()
                                 .map(|p| json!([p.id, 1, null, null, 1]))
                                 .collect::<Vec<_>>();
-                            let Some(values) = retry_search(deadline, |remaining| {
-                                self.rpc_batch_with_timeout("fDcn4b", &payloads, remaining)
-                            })?
+                            let Some(values) = retry_search(
+                                deadline,
+                                options.fail_fast_on_rate_limit,
+                                |remaining| {
+                                    self.rpc_batch_with_timeout("fDcn4b", &payloads, remaining)
+                                },
+                            )?
                             else {
                                 cursor.offset = index;
                                 next = Some(encode_cursor(&cursor)?);
@@ -1038,9 +1060,10 @@ impl PhotosClient {
             for chunk in items.chunks_mut(500) {
                 let ids = chunk.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
                 let payload = protocol::batch_payload(&ids);
-                let Some(data) = retry_search(deadline, |remaining| {
-                    self.rpc_with_timeout("EWgK9e", &payload, remaining)
-                })?
+                let Some(data) =
+                    retry_search(deadline, options.fail_fast_on_rate_limit, |remaining| {
+                        self.rpc_with_timeout("EWgK9e", &payload, remaining)
+                    })?
                 else {
                     eprintln!("Search time budget reached before all filenames could be fetched.");
                     break;

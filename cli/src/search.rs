@@ -2,7 +2,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DateRange {
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
