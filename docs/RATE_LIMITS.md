@@ -40,6 +40,18 @@ search quota, how it is scoped, or when it resets.
 
 ## Staying under the search quota
 
+For multi-query or multi-year sweeps, prefer `google-photos-web-cli search-batch`:
+
+```bash
+google-photos-web-cli search-batch "receipt" "invoice" --year 2024 --delay-ms 2500 --json
+google-photos-web-cli search-batch --cache-only --from 2024-01-01 --to 2024-12-31 --json
+```
+
+`search-batch` automates the cache-first workflow: it reuses one session, paces live queries
+sequentially (default `--delay-ms 2500`), serves fresh cached `(query, sort, limit)` entries
+with zero RPCs, filters `--from` / `--to` locally on `taken_at`, and stops immediately on
+`RESOURCE_EXHAUSTED` / HTTP 429 while saving already-completed queries to disk.
+
 When scripting multi-query or multi-year sweeps, follow these patterns to avoid
 tripping `RESOURCE_EXHAUSTED`:
 

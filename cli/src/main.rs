@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use google_photos_web_cli::{
     auth::{self, Session},
-    browser,
+    batch, browser,
     client::{self, PhotosClient, SearchOptions, SearchSort},
     dates, keepalive,
     protocol::SessionExpired,
@@ -34,6 +34,7 @@ COMMANDS:
     auth migrate-keychain   One-time upgrade from version 0.1 (macOS)
   Read (never changes your library)
     search [QUERY]          Search by text, people, place, dates; optionally download
+    search-batch [QUERY]... Run multiple paced queries with a persistent local cache
     summary [QUERY]         Screenshot Google Photos grid and summarize with DeepSeek (alias: day-summary)
     albums                  List albums available for adding photos
     people                  List face groups (people) and their IDs
@@ -52,6 +53,8 @@ EXAMPLES:
   google-photos-web-cli search "Paris October 2026" --limit 50
   google-photos-web-cli search --person "Jane Doe" --from 2026-10-01 --to 2026-10-31
   google-photos-web-cli search beach --all --json > results.json
+  google-photos-web-cli search-batch "receipt" "invoice" --year 2024 --json
+  google-photos-web-cli search-batch --cache-only --from 2024-01-01 --to 2024-12-31 --min-hits 2
   google-photos-web-cli summary
   google-photos-web-cli summary --date 2026-12-04 --json
   google-photos-web-cli summary "December 2005"
@@ -67,7 +70,7 @@ EXAMPLES:
   google-photos-web-cli set-date --album "Trip" --date 2026-11-22T10:00 --keep-spacing --dry-run
 
 MORE HELP:  google-photos-web-cli <command> --help   (or: help <command>, e.g. help search)
-OUTPUT:     readable text by default; --json on search, summary, people, inspect, download,
+OUTPUT:     readable text by default; --json on search, search-batch, summary, people, inspect, download,
             albums, album-add/-create/-rename, upload, tag, set-date, auth status.
 SAFETY:     Add --dry-run to preview upload, album-create/-add/-rename, tag, set-date.
             Album additions require --yes. Uploads skip files already in the library.
@@ -135,6 +138,33 @@ limits, including --all. JSON includes ordering, people, person_match,
 candidates_checked, complete, stop_reason, and next_page_token.
 --download DIRECTORY downloads displayed matches without changing the library."#)]
     Search(SearchArgs),
+    /// Run multiple paced search queries sequentially with a persistent cache-first workflow
+    #[command(after_help = r#"Examples:
+  google-photos-web-cli search-batch "receipt" "invoice" --year 2024
+  google-photos-web-cli search-batch --query-file queries.txt --delay-ms 2500 --json
+  google-photos-web-cli search-batch "vacation" "beach" --from 2024-06-01 --to 2024-08-31 --min-hits 2
+  google-photos-web-cli search-batch --cache-only --from 2024-01-01 --to 2024-12-31 --json
+  google-photos-web-cli search-batch "receipt" --year 2024 --refresh --cache ./my-cache.json
+
+CACHE-FIRST WORKFLOW AND RATE-LIMIT PROTECTION:
+  Queries run strictly sequentially in one reused session with a default 2500 ms
+  pause between live network queries (never after a cache hit or the last query).
+  Fresh cached results (default TTL: 24 hours) are served locally with zero RPCs
+  and do not even require a live session.
+
+  --from and --to filter capture dates locally on taken_at after fetching or
+  cache lookup, avoiding slow per-photo server metadata verification.
+  --year YYYY appends the 4-digit year to each query for server-side scoping.
+
+  If Google Photos returns RESOURCE_EXHAUSTED (RPC code 8), HTTP 429, or stalls
+  with time_limit and 0 items, remaining queries stop immediately, completed
+  results are saved atomically to the cache (0600 on Unix), partial results are
+  printed (valid JSON with --json), and the command exits 1.
+
+  Use --cache-only to filter and rank previously cached results with zero network
+  calls (even offline or during a Google Photos cooldown). Omit queries with
+  --cache-only to search across all cached photos. Read-only for your library."#)]
+    SearchBatch(SearchBatchArgs),
     /// Screenshot Google Photos for a day or search query and summarize highlights with DeepSeek
     #[command(
         alias = "day-summary",
@@ -477,6 +507,57 @@ struct SearchArgs {
     /// Download each displayed result into this directory
     #[arg(long, value_name = "DIRECTORY")]
     download: Option<PathBuf>,
+    /// Print machine-readable JSON (progress and errors go to stderr)
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct SearchBatchArgs {
+    /// One or more search queries; quote multi-word phrases (optional if --query-file or --cache-only is given)
+    #[arg(value_name = "QUERY")]
+    queries: Vec<String>,
+    /// Read queries from a text file (one per line; trims whitespace, ignores blank lines and # comments)
+    #[arg(long, value_name = "PATH")]
+    query_file: Option<PathBuf>,
+    /// Append a 4-digit year (YYYY) to each query for server-side year scoping
+    #[arg(long, value_name = "YYYY")]
+    year: Option<String>,
+    /// Google Photos sort order for each query: recent or relevant (default: recent)
+    #[arg(long, value_enum, default_value_t = SearchSort::Recent)]
+    sort: SearchSort,
+    /// Maximum matches per query, 1 to 10000 (default: 30)
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=10000))]
+    limit: u32,
+    /// Milliseconds to pause between live network queries, 0 to 60000 (default: 2500)
+    #[arg(long, default_value_t = batch::DEFAULT_DELAY_MS, value_parser = clap::value_parser!(u64).range(0..=60000))]
+    delay_ms: u64,
+    /// Per-query search time budget in seconds, 1 to 3600 (default: 20)
+    #[arg(long, default_value_t = batch::DEFAULT_MAX_SECONDS, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    max_seconds: u64,
+    /// Local inclusive capture-date lower bound applied after fetch/cache, YYYY-MM-DD
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    from: Option<String>,
+    /// Local inclusive capture-date upper bound applied after fetch/cache, YYYY-MM-DD
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    to: Option<String>,
+    /// Minimum number of matching queries required to include a photo, 1 to 10000 (default: 1)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10000))]
+    min_hits: u32,
+    /// Persistent JSON cache file path (default: <cache_dir>/google-photos-web-cli/search-cache.json)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_cache")]
+    cache: Option<PathBuf>,
+    /// Hours a cached (query, sort, limit) entry stays fresh; 0 always refreshes (default: 24)
+    #[arg(long, default_value_t = batch::DEFAULT_CACHE_TTL_HOURS, value_name = "HOURS")]
+    cache_ttl_hours: u64,
+    /// Bypass cache freshness and re-query live (still merges new results into cache)
+    #[arg(long, conflicts_with = "cache_only")]
+    refresh: bool,
+    /// Read and filter from the local cache only with zero network RPCs
+    #[arg(long, conflicts_with = "no_cache")]
+    cache_only: bool,
+    /// Disable reading from and writing to any cache file
+    #[arg(long)]
+    no_cache: bool,
     /// Print machine-readable JSON (progress and errors go to stderr)
     #[arg(long)]
     json: bool,
@@ -1364,6 +1445,191 @@ fn with_search_session<T>(mut search: impl FnMut(&mut PhotosClient) -> Result<T>
     client.save()?;
     run_and_save(client, search)
 }
+fn connect_search_client() -> Result<PhotosClient> {
+    let session = auth::load()?;
+    let target = session.chrome_refresh_target();
+    let result = PhotosClient::connect(session);
+    let Some((profile, account, expected_email)) = target else {
+        return result;
+    };
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.is::<SessionExpired>())
+    {
+        return result;
+    }
+    eprintln!("Google Photos session expired. Refreshing from the saved Chrome profile and retrying once…");
+    let store = auth::import_chrome(&profile).context("Could not refresh from Chrome")?;
+    let mut client = PhotosClient::connect(Session::new(&store, account, Some(profile))?)?;
+    if !client
+        .account_email()
+        .is_some_and(|email| email.eq_ignore_ascii_case(&expected_email))
+    {
+        bail!("Chrome is signed into a different Google Photos account. Sign into the original account and run 'google-photos-web-cli auth chrome'");
+    }
+    client.enable_chrome_refresh();
+    client.save()?;
+    Ok(client)
+}
+
+fn run_search_batch(args: SearchBatchArgs) -> Result<()> {
+    let dates =
+        google_photos_web_cli::search::DateRange::parse(args.from.as_deref(), args.to.as_deref())?;
+    if args.cache_only && args.no_cache {
+        bail!("--cache-only cannot be combined with --no-cache");
+    }
+    if args.cache_only && args.refresh {
+        bail!("--cache-only cannot be combined with --refresh");
+    }
+    let queries = batch::load_queries(
+        &args.queries,
+        args.query_file.as_deref(),
+        args.year.as_deref(),
+    )?;
+    if !args.cache_only && queries.is_empty() {
+        bail!("Provide at least one query, --query-file PATH, or --cache-only. See 'google-photos-web-cli search-batch --help'");
+    }
+
+    let cache_path = if args.no_cache {
+        None
+    } else {
+        Some(match args.cache {
+            Some(path) => path,
+            None => batch::default_cache_path()?,
+        })
+    };
+    let mut cache = match &cache_path {
+        Some(path) => batch::SearchCache::load(path)?,
+        None => batch::SearchCache::new(),
+    };
+    let initial_updated_at = cache.updated_at.clone();
+
+    let config = batch::BatchConfig {
+        queries,
+        sort: args.sort,
+        limit: args.limit as usize,
+        delay_ms: args.delay_ms,
+        max_seconds: args.max_seconds,
+        dates,
+        min_hits: args.min_hits as usize,
+        cache_ttl_hours: args.cache_ttl_hours,
+        refresh: args.refresh,
+        cache_only: args.cache_only,
+        no_cache: args.no_cache,
+        cache_path: cache_path.clone(),
+    };
+
+    let mut client: Option<PhotosClient> = None;
+    let exec_result = batch::execute_batch(
+        &config,
+        &mut cache,
+        chrono::Utc::now(),
+        |query, sort, limit, max_seconds| {
+            let c = match client.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let connected = connect_search_client()?;
+                    client = Some(connected);
+                    client.as_mut().expect("client just connected")
+                }
+            };
+            eprintln!(
+                "Querying {:?} (sort={}, limit={})...",
+                query,
+                batch::sort_name(sort),
+                limit
+            );
+            c.search_people(
+                query,
+                &[],
+                &[],
+                SearchOptions {
+                    limit,
+                    all: false,
+                    sort: Some(sort),
+                    max_seconds,
+                    dates: google_photos_web_cli::search::DateRange::default(),
+                    fail_fast_on_rate_limit: true,
+                },
+                None,
+            )
+        },
+        |delay| {
+            eprintln!(
+                "Pausing {:.1}s before next live query...",
+                delay.as_secs_f64()
+            );
+            std::thread::sleep(delay);
+        },
+    );
+
+    // Always persist rotated session cookies if we connected.
+    if let Some(c) = &client {
+        if let Err(err) = c.save() {
+            eprintln!("Warning: could not save updated session in the private .env file: {err:#}");
+        }
+    }
+
+    // Persist any completed query results even if a later query hit a rate limit or fatal error.
+    let cache_changed = cache.updated_at != initial_updated_at;
+    if let Some(path) = &cache_path {
+        if cache_changed {
+            if let Err(err) = cache.save_atomic(path) {
+                if exec_result.is_ok() {
+                    return Err(err);
+                }
+                eprintln!(
+                    "Warning: could not save partial search cache to {}: {err:#}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let (report, _) = exec_result?;
+
+    if args.json {
+        print_json(&report)?;
+    } else {
+        println!(
+            "{} matched photo(s) across {} completed query(s) ({} cache hit(s), {} live, {} remaining)",
+            report.items.len(),
+            report.completed_queries.len(),
+            report.cache_hit_queries.len(),
+            report.live_queries.len(),
+            report.remaining_queries.len(),
+        );
+        if let Some(path) = &report.cache_path {
+            println!("Cache: {}", path.display());
+        }
+        for item in &report.items {
+            println!(
+                "{}  {}  {}  [hits={}]  {}  ({})",
+                item.id,
+                item.taken_at.as_deref().unwrap_or("date unknown"),
+                item.media_type,
+                item.hit_count,
+                item.filename.as_deref().unwrap_or("filename unavailable"),
+                item.matched_queries.join(", ")
+            );
+        }
+    }
+
+    if report.rate_limited {
+        bail!(
+            "Rate limited by Google Photos after {} completed query(s) ({} remaining). {}",
+            report.completed_queries.len(),
+            report.remaining_queries.len(),
+            report
+                .rate_limit_error
+                .as_deref()
+                .unwrap_or("Partial results were printed and saved to cache.")
+        );
+    }
+
+    Ok(())
+}
+
 fn run_summary(args: SummaryArgs) -> Result<()> {
     let target = summary::resolve_target(
         args.positional_query.as_deref(),
@@ -1539,6 +1805,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Local session file cleared. Chrome and exported copies remain signed in. Unset GPHOTOS_SESSION too if you supplied it in your shell.");
         }
         Command::Summary(args) => run_summary(args)?,
+        Command::SearchBatch(args) => run_search_batch(args)?,
         Command::Search(args) => {
             let dates = google_photos_web_cli::search::DateRange::parse(
                 args.from.as_deref(),
@@ -1571,6 +1838,7 @@ fn run(cli: Cli) -> Result<()> {
                         sort: args.sort,
                         max_seconds: args.max_seconds,
                         dates: dates.clone(),
+                        fail_fast_on_rate_limit: false,
                     },
                     args.page_token.as_deref(),
                 )?;

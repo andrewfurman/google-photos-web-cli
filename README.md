@@ -132,6 +132,35 @@ google-photos-web-cli download PHOTO_ID --output ./exact-filename.jpg --json
 google-photos-web-cli search "Paris 2025" --limit 10 --download ./photos
 ```
 
+### Batch search with pacing and a persistent local cache
+
+For multi-query sweeps (such as searching several keywords or a query list file across a year),
+use `search-batch`. It runs queries strictly sequentially in one reused session with a default
+2.5-second pause (`--delay-ms 2500`) between live queries, caches results locally
+(`<cache_dir>/google-photos-web-cli/search-cache.json`, 24-hour TTL by default), and stops
+immediately on `RESOURCE_EXHAUSTED` / HTTP 429 while preserving completed queries in the cache.
+
+```bash
+# Run multiple queries scoped to a year, paced at 2.5s between live queries
+google-photos-web-cli search-batch "receipt" "invoice" --year 2024 --json
+
+# Read queries from a file (one per line; blank lines and # comments ignored)
+google-photos-web-cli search-batch --query-file queries.txt --delay-ms 2500 --limit 30 --json
+
+# Filter capture dates locally and require photos that matched at least 2 queries
+google-photos-web-cli search-batch "vacation" "beach" --from 2024-06-01 --to 2024-08-31 --min-hits 2
+
+# Query and filter the local cache offline with zero network RPCs
+google-photos-web-cli search-batch --cache-only --from 2024-01-01 --to 2024-12-31 --json
+
+# Force a live refresh while merging new results into the cache
+google-photos-web-cli search-batch "receipt" --year 2024 --refresh
+```
+
+Results are deduplicated by photo ID and ranked by `hit_count` descending (multi-query matches
+first), then `taken_at` descending. `--from` and `--to` filter `taken_at` locally after fetching
+or cache lookup so they never trigger slow server-side per-photo metadata verification.
+
 ## Advanced search options
 
 ### Add text terms in scripts
