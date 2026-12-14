@@ -49,7 +49,11 @@ reported under `people` only.
 
 The web client sends `k9FTge` when "Edit faces" is confirmed with Done; picking a
 person in the dialog sends nothing by itself. Removing a face and renaming groups
-use other, unmapped requests.
+use other, unmapped requests. `k9FTge` requires an existing server-generated
+`face_id` from extended-record field 21; Google Photos does not expose a web UI
+tool or RPC to submit custom `[left,top,right,bottom]` coordinates and create a
+new face box on an undetected face (manually verified in the Google Photos web
+UI by Andrew Furman on Thursday, December 3, 2026).
 
 Parsers support sparse trailing field objects. Tests must use synthetic values
 and cover missing/unknown fields, malformed data, and identity boundaries. For
