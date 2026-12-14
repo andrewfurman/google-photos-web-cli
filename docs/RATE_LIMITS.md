@@ -35,8 +35,20 @@ search quota, how it is scoped, or when it resets.
 - **Cooldown duration:** After tripping `RESOURCE_EXHAUSTED`, a single small
   query (`--limit 10`) briefly succeeded ~25 minutes later, but immediately
   starting another batch tripped `RESOURCE_EXHAUSTED` again on the first query.
-  Plan on a multi-hour or next-day cooldown once the account-level search
-  quota is exhausted.
+  Follow-up testing on December 13-14, 2026 showed keyword searches were still
+  returning `RESOURCE_EXHAUSTED` **17.5 hours** after the burst, and recovered
+  after **24+ hours**. Plan on a 24-hour (or longer) rolling cooldown once the
+  account-level keyword-search quota is exhausted.
+- **Date-only timeline scans use a separate quota:** Even while keyword search
+  was returning `RESOURCE_EXHAUSTED` (17.5 hours into the cooldown), date-only
+  chronological scans (`search --from YYYY-MM-DD --to YYYY-MM-DD --limit 5`,
+  with no keyword) succeeded normally in ~3 seconds.
+- **Long multi-word phrases + year under `--sort recent`:** Across December
+  12-14, 2026, 2-word queries (`"<vendor> 2025"`, `"<portal> 2024"`) succeeded
+  immediately, while 4-word phrase + year queries (`"after visit summary 2025"`,
+  `"explanation of benefits 2025"`) immediately returned `RPC code 8:
+  RESOURCE_EXHAUSTED` under `--sort recent`, even after a 27-hour wait. Keep
+  year-scoped `--sort recent` queries short (1-2 words plus the year).
 
 ## Staying under the search quota
 
